@@ -4,6 +4,12 @@ Run twice:
     python tests/test_model_hooks.py MODEL_DIR OUT.npz --baseline   # stock oMLX, no hooks
     python tests/test_model_hooks.py MODEL_DIR OUT.npz              # hooks installed
 
+Load options (pass the same ones to both runs):
+    --engram-ssd   Engram tables served from the checkpoint (DiskEngramEmbedding)
+    --ced          CED prefill (needs a CED layout, make_tiny_v41.py --layout ced):
+                   prompts are longer than the window and prefill goes through
+                   the scheduler's cache-only entry, the last token decodes
+
 The second run compares against the baseline and checks:
   1. stock forwards with hooks installed are bit-identical to stock oMLX
      (prefill, decode B=1, batched decode B=2);
@@ -25,6 +31,8 @@ import numpy as np
 
 MODEL, OUT = sys.argv[1], sys.argv[2]
 BASELINE = "--baseline" in sys.argv
+ENGRAM_SSD = "--engram-ssd" in sys.argv
+CED = "--ced" in sys.argv
 
 if not BASELINE:
     tmp = Path(tempfile.mkdtemp())
@@ -38,16 +46,29 @@ apply_patch()
 from omlx.patches.deepseek_v41 import loading  # noqa: E402
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache  # noqa: E402
 
-model, _ = loading.load(MODEL)
+model, _ = loading.load(MODEL, engram_ssd_offload=ENGRAM_SSD, ced_prefill=CED)
 lm = model.language_model
 cfg = lm._config
-P1 = [1, 400, 500, 600, 700, 800, 900, 1000] * 5 + [42]
-P2 = [1, 1200, 1300, 77, 1500, 1600, 1700] * 6 + [43]
+if CED and not cfg.ced_prefill:
+    sys.exit("--ced: the checkpoint layout does not support CED prefill")
+if ENGRAM_SSD and not any(getattr(layer.engram.embed, "_resident", 0) is None
+                          for layer in lm.layers if getattr(layer, "engram", None) is not None):
+    sys.exit("--engram-ssd: Engram tables are not on SSD")
+REPEAT = 8 if CED else 1  # CED only skips the decoder when a prompt is longer than the window
+P1 = [1, 400, 500, 600, 700, 800, 900, 1000] * (5 * REPEAT) + [42]
+P2 = [1, 1200, 1300, 77, 1500, 1600, 1700] * (6 * REPEAT) + [43]
+print("load:", {"engram_ssd": ENGRAM_SSD, "ced": bool(cfg.ced_prefill), "prompt": len(P1), "window": cfg.window_size})
 
 
 def prefill(ids):
     cache = lm.make_cache()
-    logits = model(mx.array([ids]), cache=cache)
+    if CED:
+        # The scheduler's path: all but the last token through the cache-only
+        # entry (CED skips the decoder there), the last token as the first step.
+        mx.eval(model(mx.array([ids[:-1]]), cache=cache, _ced_prefill=True))
+        logits = model(mx.array([ids[-1:]]), cache=cache)
+    else:
+        logits = model(mx.array([ids]), cache=cache)
     mx.eval(logits)
     return logits[:, -1], cache
 
@@ -149,10 +170,12 @@ print(f"{'PASS' if changed > 0 else 'FAIL'} steering changes logits, max|d|={cha
 from omlx_steer.adapters import deepseek_v41 as A  # noqa: E402
 
 seen = []
+calls = {}
 orig_apply = A._apply
 
 
 def spy(st, layer, y, writer):
+    calls[writer] = calls.get(writer, set()) | {layer}
     out = orig_apply(st, layer, y, writer)
     p = st.active_rows()[0]
     if p is not None and p.direction(layer) is not None:
@@ -170,14 +193,26 @@ worst = max(seen) if seen else 1.0
 print(f"{'PASS' if worst < 2e-2 else 'FAIL'} residual component after projection / before: max {worst:.3g} over {len(seen)} writer calls")
 if worst >= 2e-2:
     fails.append("orthogonality")
+# every writer kind reaches the projection, decoder layers included (CED tail / replay)
+want = {"attn": set(range(cfg.n_layers)), "ffn": set(range(cfg.n_layers)), "engram": set(cfg.engram_layer_ids)}
+for writer, layers in want.items():
+    missing = sorted(layers - calls.get(writer, set()))
+    print(f"{'PASS' if not missing else 'FAIL'} {writer} writer projected on every layer" + (f", missing {missing}" if missing else ""))
+    if missing:
+        fails.append(f"{writer} coverage")
 
 # 5. kernel vs reference
+mx.random.seed(5)
 y = (mx.random.normal((3, 5, cfg.dim)) * 3).astype(mx.bfloat16)
 ds = [mx.array(dirs[3]), None, mx.array(dirs[4][:1])]
 k = project(y, ds, [1.0, 0.0, 0.7])
 r = _reference(y, ds, [1.0, 0.0, 0.7])
 kd = float(mx.max(mx.abs(k.astype(mx.float32) - r.astype(mx.float32))))
 same("kernel stock row untouched", k[1], y[1])
-print(f"{'PASS' if kd < 0.05 else 'FAIL'} kernel vs reference max|d|={kd:.3g}")
+# both round to bf16: allow one bf16 step (8 mantissa bits) at the largest magnitude
+tol = 2.0 ** -7 * float(mx.max(mx.abs(r.astype(mx.float32))))
+print(f"{'PASS' if kd <= tol else 'FAIL'} kernel vs reference max|d|={kd:.3g} (1 bf16 step {tol:.3g})")
+if kd > tol:
+    fails.append("kernel")
 print("stats", R.stats)
 print("RESULT", "OK" if not fails else f"FAILED {fails}")

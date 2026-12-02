@@ -51,9 +51,14 @@ def engram_rows(layer_ids, ngram, heads, vocab):
     return rows
 
 
-def tiny_text_config(real_text):
+def tiny_text_config(real_text, layout="default"):
     layers, mtp = 6, 3
     engram_ids, ngram, heads, evocab = [1, 3], 4, 8, 1000
+    ratios, kv_src, cand = [0, 0, 2, 2, 1, 1], [2, 4], 4
+    if layout == "ced":
+        # The release's CED shape: the midpoint (3) is the ratio-1 kv/index source
+        # of the whole decoder half, and Engram sits below it (as layers 1 and 14 of 40).
+        engram_ids, ratios, kv_src, cand = [1, 2], [0, 2, 2, 1, 1, 1], [1, 3], 3
     text = dict(real_text)
     text.update(
         hidden_size=1024,
@@ -67,13 +72,13 @@ def tiny_text_config(real_text):
         o_groups=8,
         n_routed_experts=16,
         num_experts_per_tok=4,
-        compress_ratios=[0, 0, 2, 2, 1, 1] + [0] * mtp,
-        kv_source_layer_ids=[2, 4],
-        index_source_layer_ids=[2, 4],
+        compress_ratios=ratios + [0] * mtp,
+        kv_source_layer_ids=kv_src,
+        index_source_layer_ids=kv_src,
         index_n_heads=8,
         index_head_dim=128,
         index_topk=64,
-        candidate_source_layer_id=4,
+        candidate_source_layer_id=cand,
         candidate_topk_blocks=64,
         candidate_block_size=8,
         engram_layer_ids=engram_ids,
@@ -103,6 +108,11 @@ def main():
     ap.add_argument("--tokenizer-from", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--layout", choices=("default", "ced"), default="default",
+                    help="ced: a layer layout that supports CED prefill")
+    ap.add_argument("--engram", choices=("bf16", "fp8"), default="bf16",
+                    help="fp8: Engram tables as the -ngram release ships them "
+                         "(F8_E4M3 rows, one F8_E8M0 scale per 32 channels, own shard)")
     args = ap.parse_args()
 
     from omlx.patches.deepseek_v41 import apply_patch
@@ -114,7 +124,7 @@ def main():
     src, out = Path(args.tokenizer_from), Path(args.out)
     real = json.loads((src / "config.json").read_text())
     cfg = {k: v for k, v in real.items() if k not in ("vision_config",)}
-    cfg["text_config"] = tiny_text_config(real["text_config"])
+    cfg["text_config"] = tiny_text_config(real["text_config"], args.layout)
     cfg["omlx_deepseek_v41"] = {"version": 1, "preserve_mtp": True, "quantized_modules": {}}
 
     config = ModelConfig.from_dict(cfg)
@@ -152,9 +162,13 @@ def main():
 
     out.mkdir(parents=True, exist_ok=True)
     shard = "model-00001-of-00001.safetensors"
+    weight_map = {}
+    if args.engram == "fp8":
+        weight_map = write_fp8_engram(out, tensors, cfg)
     mx.save_safetensors(str(out / shard), tensors)
+    weight_map.update({k: shard for k in tensors})
     (out / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {k: shard for k in tensors}}, indent=1)
+        json.dumps({"weight_map": weight_map}, indent=1)
     )
     (out / "config.json").write_text(json.dumps(cfg, indent=1))
     for f in ("tokenizer.json", "tokenizer_config.json", "LICENSE"):
@@ -162,6 +176,36 @@ def main():
             shutil.copy(src / f, out / f)
     total = sum(v.nbytes for v in tensors.values())
     print(f"wrote {out} ({total / 2**20:.1f} MiB, {len(tensors)} tensors, {len(quantized)} quantized)")
+
+
+def write_fp8_engram(out, tensors, cfg, shard="engram-00001-of-00001.safetensors"):
+    """Move the Engram tables out of `tensors` into their own shard in the source
+    FP8 layout (what oQ "Keep original Engram tables" exports) and describe them in
+    omlx_deepseek_v41.engram_tables. Returns the weight_map entries of that shard."""
+    header, blobs, offset, specs = {}, [], 0, {}
+    for name in sorted(k for k in tensors if k.endswith(".engram.embed.weight")):
+        module = name[: -len(".weight")]
+        w, s = mx.quantize(tensors.pop(name).astype(mx.bfloat16), group_size=32, bits=8, mode="mxfp8")[:2]
+        mx.eval(w, s)
+        rows = w.shape[0]
+        values = np.array(w).view(np.uint8).reshape(rows, -1)  # little-endian packing = element order
+        scales = np.array(s).astype(np.uint8).reshape(rows, -1)
+        for key, arr, dtype in ((name, values, "F8_E4M3"), (module + ".scales", scales, "F8_E8M0")):
+            raw = np.ascontiguousarray(arr).tobytes()
+            header[key] = {"dtype": dtype, "shape": list(arr.shape), "data_offsets": [offset, offset + len(raw)]}
+            blobs.append(raw)
+            offset += len(raw)
+        specs[module] = {"weight_file": shard, "weight_key": name, "group_size": 32,
+                         "scale_file": shard, "scale_key": module + ".scales", "mode": "mxfp8"}
+    meta = json.dumps(header, separators=(",", ":")).encode()
+    meta += b" " * (-len(meta) % 8)
+    with open(out / shard, "wb") as f:
+        f.write(len(meta).to_bytes(8, "little"))
+        f.write(meta)
+        for raw in blobs:
+            f.write(raw)
+    cfg["omlx_deepseek_v41"]["engram_tables"] = specs
+    return {k: shard for k in header}
 
 
 if __name__ == "__main__":

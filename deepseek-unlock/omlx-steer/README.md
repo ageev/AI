@@ -9,8 +9,10 @@ runtime (directional ablation, Arditi et al. 2024). It is exactly equivalent
 to orthogonalising the writer weights, but needs no re-quantised checkpoint,
 no reload, and can differ between rows of the same continuous batch.
 
-Status: works with oMLX 0.8.4 (ported from 0.8.3 on 2026-11-26) and the DeepSeek-V4.1 model family
+Status: works with oMLX 0.8.5.dev1 (ported from 0.8.4 on 2026-12-02) and the DeepSeek-V4.1 model family
 (hyper-connections, Engram, DSpark MTP). Other architectures need an adapter.
+Tested load modes: Engram tables in RAM or on SSD (`deepseek_v41_engram_ssd_offload`),
+4-bit affine or source FP8 tables (the `-ngram` checkpoints), CED prefill on or off.
 
 ## Guarantees
 
@@ -52,7 +54,9 @@ with `omlx_steer` gets 400.
 ## Tools
 
 * `tools/make_tiny_v41.py` - random-weight 6-layer DeepSeek-V4.1 in oMLX's
-  converted format (MXFP8 / MXFP4, Engram, 3 DSpark stages) for tests.
+  converted format (MXFP8 / MXFP4, Engram, 3 DSpark stages) for tests;
+  `--layout ced` gives a layer layout with CED prefill, `--engram fp8` stores
+  the Engram tables as the `-ngram` releases do (F8_E4M3 + E8M0, own shard).
 * `tools/capture.py`, `tools/directions.py` - activations through a live
   server, then refusal / domain directions with biprojection.
 * `tools/sweep.py` - layer / alpha screening via overrides.

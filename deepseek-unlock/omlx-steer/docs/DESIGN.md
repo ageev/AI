@@ -63,7 +63,7 @@ VLM image hashes, so prefix cache, paged SSD cache, boundary snapshots and MTP
 priming sidecars are all keyed by it. Stock requests produce exactly the keys
 they produced before.
 
-## Hook points (DeepSeek-V4.1, oMLX 0.8.4)
+## Hook points (DeepSeek-V4.1, oMLX 0.8.5.dev1)
 
 The residual is `hc_mult = 4` hyper-connection streams. Each writer produces
 one `[dim]` vector per token and `hc_post` adds `post_j * x` to stream `j`;
@@ -79,6 +79,16 @@ stream mixing.
 
 All four main-model paths pass both writer outputs through `blk.sum_ranks`
 (a no-op without tensor parallelism) right before they enter the streams.
+
+CED prefill (decoder half on the trailing window only, plus the replay of a
+skipped window) runs the decoder layers through `Block.__call__` with
+`ced_tail`, so the same `sum_ranks` hook covers it; the midpoint layer's global
+KV is projected from encoder-final states that the steered encoder layers
+already wrote. Engram SSD offload swaps only `Engram.embed` for
+`DiskEngramEmbedding` (rows read from the checkpoint, FP8 or affine), and the
+hooked `Engram.__call__` is unchanged. `tests/test_model_hooks.py --ced
+--engram-ssd` checks stock bit-identity and that every writer of every layer is
+projected in these modes.
 
 ## Fail-closed upstream drift
 
