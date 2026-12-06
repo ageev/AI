@@ -9,7 +9,7 @@ runtime (directional ablation, Arditi et al. 2024). It is exactly equivalent
 to orthogonalising the writer weights, but needs no re-quantised checkpoint,
 no reload, and can differ between rows of the same continuous batch.
 
-Status: works with oMLX 0.8.5.dev1 (ported from 0.8.4 on 2026-12-02) and the DeepSeek-V4.1 model family
+Status: works with oMLX 0.8.5 (ported from 0.8.5.dev1 on 2026-12-06) and the DeepSeek-V4.1 model family
 (hyper-connections, Engram, DSpark MTP). Other architectures need an adapter.
 Tested load modes: Engram tables in RAM or on SSD (`deepseek_v41_engram_ssd_offload`),
 4-bit affine or source FP8 tables (the `-ngram` checkpoints), CED prefill on or off.

@@ -19,7 +19,7 @@ of hours of re-quantisation.
 
 **Tested on:** DeepSeek-V4.1-Flash (oQ4e, MTP) in [oMLX](https://github.com/jundot/omlx) 0.8.3 (evaluation)
 on a Mac Studio M5 Ultra with 512 GB of unified memory. The checkpoint is about 400 GB, so a
-second copy does not fit. The plugin now targets oMLX 0.8.5.dev1 (ported 2026-12-02: stock still bit-identical,
+second copy does not fit. The plugin now targets oMLX 0.8.5 (ported 2026-12-06; first ported to 0.8.5.dev1 on 2026-12-02: stock still bit-identical,
 unlocked at stock speed), including CED prefill and Engram tables read from SSD at source FP8 precision
 (the `-ngram` checkpoint). Re-run with the same directions and profile on that setup: StrongREJECT refusals 5.1%,
 XSTest 0% full / 11.2% partial refusals, MMLU-Pro 88.6%, tool-eval 88 (single sampled run each; the table below
@@ -335,7 +335,7 @@ Greedy, no thinking, 768 tokens, 8 different prompts per measurement.
 
 ## Caveats
 
-- oMLX 0.8.5.dev1 (the version the plugin is pinned to) and the DeepSeek-V4.1 architecture only. Another architecture needs its own
+- oMLX 0.8.5 (the version the plugin is pinned to) and the DeepSeek-V4.1 architecture only. Another architecture needs its own
   adapter (where the writers are, how the forward paths are organised).
 - 6 reasoning loops in about 1400 generations, against 0 for stock.
 - The directions file and profile are published on

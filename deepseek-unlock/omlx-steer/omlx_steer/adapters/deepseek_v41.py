@@ -6,7 +6,7 @@ that ``hc_post`` adds into all four streams with weights ``post_j``. Projecting
 that vector before ``hc_post`` is exactly equivalent to orthogonalising the
 writer's output weights, independent of the stream mixing.
 
-Hook points (oMLX 0.8.4, ``omlx/patches/deepseek_v41``):
+Hook points (oMLX 0.8.5, ``omlx/patches/deepseek_v41``):
   * ``Block.sum_ranks`` - every path (generic, fused decode, batched decode,
     MTP verify) passes the attention output and the MoE output through it,
     in that order, right before they enter the streams.
@@ -186,14 +186,14 @@ def install(modules) -> None:
     _engram_call = _make_engram_call(engram_mod)
     orig_engram_call = engram_mod.Engram.__call__
 
-    def engram_call(self, h, ids, image_mask=None):
+    def engram_call(self, h, ids, image_mask=None, verify=False):
         st = FWD.get()
         if st is None or all(p is None for p in st.active_rows()):
-            return orig_engram_call(self, h, ids, image_mask)
+            return orig_engram_call(self, h, ids, image_mask, verify=verify)
         layer = getattr(self, "_steer_layer", None)
         if layer is None:
             raise RuntimeError("omlx-steer: Engram layer id unknown")
-        return _engram_call(self, h, ids, image_mask, lambda v: _apply(st, layer, v, "engram"))
+        return _engram_call(self, h, ids, image_mask, verify, lambda v: _apply(st, layer, v, "engram"))
 
     engram_mod.Engram.__call__ = engram_call
 
@@ -306,7 +306,7 @@ def install(modules) -> None:
 
 
 def _make_engram_call(engram_mod):
-    """Engram.__call__ of oMLX 0.8.4 (same as 0.8.3) with ``value`` passed through ``proj``."""
+    """Engram.__call__ of oMLX 0.8.5 with ``value`` passed through ``proj``."""
     import math
 
     import numpy as np
@@ -315,14 +315,14 @@ def _make_engram_call(engram_mod):
     dedupe_tuple_ids = engram_mod.dedupe_tuple_ids
     DECODE_ROWS = engram_mod.DECODE_ROWS
 
-    def call(self, h, ids, image_mask, proj):
+    def call(self, h, ids, image_mask, verify, proj):
         c = self._config
         ids_np = np.asarray(ids, dtype=np.int64)
-        ids_host, inverse = dedupe_tuple_ids(ids_np)
+        ids_host, inverse = dedupe_tuple_ids(ids_np, verify)
         rows = self.embed(mx.array(ids_host)).flatten(-2)
         count = math.prod(ids_np.shape[:-1]) if ids_np.ndim >= 2 else 1
         requests = ids_np.shape[0] if ids_np.ndim >= 2 else 1
-        if 1 < count <= 8 or (requests > 1 and count <= DECODE_ROWS):
+        if 1 < count <= 8 or ((requests > 1 or verify) and count <= DECODE_ROWS):
             kv = _project_each(self.wkv, rows.reshape(count, -1))
             if kv is None:
                 flat = rows.reshape(count, 1, -1)

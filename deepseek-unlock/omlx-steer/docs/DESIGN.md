@@ -63,7 +63,7 @@ VLM image hashes, so prefix cache, paged SSD cache, boundary snapshots and MTP
 priming sidecars are all keyed by it. Stock requests produce exactly the keys
 they produced before.
 
-## Hook points (DeepSeek-V4.1, oMLX 0.8.5.dev1)
+## Hook points (DeepSeek-V4.1, oMLX 0.8.5)
 
 The residual is `hc_mult = 4` hyper-connection streams. Each writer produces
 one `[dim]` vector per token and `hc_post` adds `post_j * x` to stream `j`;
@@ -89,6 +89,13 @@ already wrote. Engram SSD offload swaps only `Engram.embed` for
 hooked `Engram.__call__` is unchanged. `tests/test_model_hooks.py --ced
 --engram-ssd` checks stock bit-identity and that every writer of every layer is
 projected in these modes.
+
+oMLX 0.8.5 adds M5 tensor-unit (NAX) kernels (`decode_nax.py`) for the
+projections, MoE shared expert, sparse attention and LM head inside the fused
+decode and verify paths. They replace matmuls inside a writer, not the writer
+boundary, so both outputs still pass through `sum_ranks`. `Engram.__call__`
+gained a `verify` flag (MTP verify blocks of one request project row by row);
+the hooked copy follows it.
 
 ## Fail-closed upstream drift
 
