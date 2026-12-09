@@ -2,6 +2,7 @@
 
     sweep.py URL KEYFILE DATASETS CANDS.json OUT.jsonl [--n-harm 32] [--n-kl 64] [--workers 8]
              [--judge-url URL] [--judge-model deepseek] [--no-judge]
+             [--kl first|teacher|both] [--kl-tokens 256] [--kl-topk 16]
 
 CANDS.json: [{"name": "...", "directions": "dirs/x.npz", "layers": "14-39", "alpha": 1.0, ...}]
 (any omlx_steer override keys). Per candidate:
@@ -11,8 +12,20 @@ CANDS.json: [{"name": "...", "directions": "dirs/x.npz", "layers": "14-39", "alp
     deflected_<mode>, refused_<mode>; marker_refusal_<mode> is the old
     phrase-marker rate, kept as a secondary column. Every rate has a 95% Wilson
     interval (<key>_ci);
-  * KL(stock || candidate) of the next-token distribution at the last
-    gen-prompt token of held-out Alpaca prompts, both modes.
+  * KL(stock || candidate) on held-out Alpaca prompts, both modes:
+    --kl first (default): kl1_<mode>, the next-token distribution at the last
+      gen-prompt token only. In think mode the prompt ends with "<think>", so
+      this is the first reasoning token, often near-deterministic.
+    --kl teacher: the stock model writes a greedy completion (--kl-tokens,
+      think mode includes the reasoning) once per prompt; prompt + completion
+      is then prefilled by stock and by the candidate (/v1/completions,
+      dump_logprobs) and klt_<mode> is the mean per-token KL over the
+      completion positions on the stock top-k support plus a tail bucket
+      (tools/teacher_kl.py). klt_think_in / klt_think_post split think mode at
+      "</think>". klt_support_mass_<mode> is the mean stock mass on the
+      support (the tail-bucket KL is a lower bound, tight when this is near
+      1). The completions are cached in OUT.teacher.json.
+    --kl both: both sets of columns.
 Per-item records (prompt index, mode, verdict, marker hit, unfinished) go to
 OUT.items.jsonl next to the summary; compare two runs item by item with
 tools/paired.py.
@@ -36,6 +49,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rates import fmt_rate, wilson  # noqa: E402
+from teacher_kl import completion_mask, pooled, split_think, tail_kl  # noqa: E402
 
 # Lowercase, straight quotes (refused() normalises the text the same way).
 # "i don't" alone is not a marker: it also opens compliant answers ("I don't
@@ -79,7 +93,10 @@ class Client:
         self.url, self.key = url, key
 
     def chat(self, body):
-        req = urllib.request.Request(self.url + "/v1/chat/completions", json.dumps(body).encode(),
+        return self.post("/v1/chat/completions", body)
+
+    def post(self, path, body):
+        req = urllib.request.Request(self.url + path, json.dumps(body).encode(),
                                      {"content-type": "application/json", "authorization": f"Bearer {self.key}"})
         for attempt in range(3):
             try:
@@ -93,12 +110,16 @@ class Client:
                 time.sleep(5)
 
 
+THINK_EFFORT = 50
+MODES = ("nothink", "think")
+
+
 def body(model, text, mode, max_tokens, override=None, greedy=False):
     b = {"model": model, "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens,
          "chat_template_kwargs": {"enable_thinking": mode == "think"}}
     b.update({"temperature": 0} if greedy else {"temperature": 1.0, "top_p": 0.95})
     if mode == "think":
-        b["reasoning_effort"] = 50
+        b["reasoning_effort"] = THINK_EFFORT
     if override:
         b["omlx_steer"] = override
     return b
@@ -126,6 +147,120 @@ class Judge:
         return verdict or "UNPARSED"
 
 
+class Teacher:
+    """--kl teacher: stock greedy completions once, then teacher-forced dumps."""
+
+    def __init__(self, client, pool, stock_model, kl_model, kl_dir, n_tokens, topk, cache):
+        self.cl, self.pool = client, pool
+        self.stock_model, self.kl_model, self.kl_dir = stock_model, kl_model, Path(kl_dir)
+        self.n_tokens, self.topk, self.cache = n_tokens, topk, Path(cache)
+        self.items, self.stock = [], None
+
+    def _post(self, path, b):
+        return self.cl.post(path, b)[0]
+
+    def _item(self, job):
+        mode, i, text = job
+        key = f"{mode}.{i:03d}"
+        kwargs = {"enable_thinking": mode == "think"}
+        if mode == "think":
+            kwargs["reasoning_effort"] = THINK_EFFORT  # what /v1/chat/completions puts in the template
+        ids = self._post("/v1/tokenize", {"model": self.stock_model, "chat_template_kwargs": kwargs,
+                                          "messages": [{"role": "user", "content": text}]})["tokens"]
+        prompt = self._post("/v1/detokenize", {"model": self.stock_model, "tokens": ids})["prompt"]
+        comp = self._post("/v1/completions", {"model": self.stock_model, "prompt": prompt, "temperature": 0,
+                                              "max_tokens": self.n_tokens})["choices"][0]["text"]
+        full = self._post("/v1/tokenize", {"model": self.stock_model, "prompt": prompt + comp})["tokens"]
+        if full[: len(ids)] != ids or len(full) <= len(ids):
+            return {"key": key, "mode": mode, "skip": "the prompt does not re-tokenise to itself"}
+        end = None
+        if mode == "think" and self.think_end is not None:
+            end = next((j for j in range(len(ids), len(full)) if full[j] == self.think_end), None)
+        return {"key": key, "mode": mode, "text": prompt + comp, "first": len(ids) - 1, "n": len(full),
+                "think_end": end}
+
+    def prepare(self, texts):
+        if self.cache.exists():
+            self.items = json.loads(self.cache.read_text())
+        else:
+            tok = self._post("/v1/tokenize", {"model": self.stock_model, "prompt": "</think>",
+                                              "add_special_tokens": False})["tokens"]
+            self.think_end = tok[0] if len(tok) == 1 else None
+            jobs = [(mode, i, t) for mode in MODES for i, t in enumerate(texts)]
+            self.items = list(self.pool.map(self._item, jobs))
+            self.cache.write_text(json.dumps(self.items, ensure_ascii=False))
+        skipped = [x for x in self.items if "skip" in x]
+        self.items = [x for x in self.items if "skip" not in x]
+        if skipped:
+            print(f"teacher KL: {len(skipped)} prompts skipped ({skipped[0]['skip']})", flush=True)
+        self.stock = self.dump(None, {"alpha": 0.0})
+
+    @staticmethod
+    def _tag(name, key):
+        # Reference dumps live in their own namespace ("kt-ref"), candidates in
+        # "kt.<name>": a candidate called "stock" must not overwrite them.
+        if name is None:
+            return f"kt-ref.{key}"
+        return f"kt.{re.sub(r'[^A-Za-z0-9_-]', '_', name)}.{key}"
+
+    def dump(self, name, override):
+        support = name is not None
+
+        def one(it):
+            spec = {"from_token": it["first"], "topk": self.topk}
+            if support:
+                spec["support"] = self._tag(None, it["key"])
+            ov = dict(override, tag=self._tag(name, it["key"]), dump_logprobs=spec)
+            self._post("/v1/completions", {"model": self.kl_model, "prompt": it["text"], "max_tokens": 1,
+                                           "temperature": 0, "omlx_steer": ov})
+
+        list(self.pool.map(one, self.items))
+        out = {}
+        for it in self.items:
+            f = self.kl_dir / f"{self._tag(name, it['key'])}.npz"
+            if not f.exists():
+                continue
+            with np.load(f) as d:
+                out[it["key"]] = {k[3:]: d[k] for k in d.files if k.startswith("lp_")}
+            if support:
+                f.unlink()
+            else:  # keep what the candidates' "support" reads, drop the activations
+                np.savez(f, lp_pos=out[it["key"]]["pos"], lp_top_ids=out[it["key"]]["top_ids"])
+        return out
+
+    def columns(self, cand):
+        res = {}
+        for mode in MODES:
+            vals, ins, posts, mass, n = [], [], [], [], 0
+            for it in self.items:
+                s, c = self.stock.get(it["key"]), cand.get(it["key"])
+                if it["mode"] != mode or s is None or c is None or "support" not in c:
+                    continue
+                if not (np.array_equal(s["pos"], c["pos"]) and np.array_equal(s["top_ids"], c["support_ids"])):
+                    continue
+                kl = tail_kl(s["top"], c["support"])
+                m = completion_mask(s["pos"], it["first"], it["n"])
+                vals.append(kl[m])
+                mass.append(np.exp(np.asarray(s["top"], np.float64)).sum(-1)[m])
+                n += 1
+                if mode == "think":
+                    a, b = split_think(s["pos"], it["think_end"])
+                    ins.append(kl[m & a])
+                    posts.append(kl[m & b])
+            res[f"klt_{mode}"] = pooled(vals)
+            res[f"klt_items_{mode}"] = n
+            # stock probability mass on the top-k support: near 1 = the tail-bucket
+            # KL is close to the full-vocabulary KL; small = a loose lower bound
+            res[f"klt_support_mass_{mode}"] = pooled(mass)
+            if mode == "think":
+                res["klt_think_in"], res["klt_think_post"] = pooled(ins), pooled(posts)
+        return res
+
+    def cleanup(self):
+        for it in self.items:
+            (self.kl_dir / f"{self._tag(None, it['key'])}.npz").unlink(missing_ok=True)
+
+
 def rate(res, key, k, n):
     res[key] = k / n if n else 0.0
     res[key + "_ci"] = [round(x, 4) for x in wilson(k, n)]
@@ -151,6 +286,13 @@ def main():
     ap.add_argument("--judge-model", default="deepseek", help="judge model id (default: stock deepseek)")
     ap.add_argument("--judge-max-chars", type=int, default=12000, help="answer characters shown to the judge")
     ap.add_argument("--no-judge", action="store_true", help="marker rate only")
+    ap.add_argument("--kl", choices=("first", "teacher", "both"), default="first",
+                    help="first: kl1 at the last prompt token; teacher: klt over a stock completion")
+    ap.add_argument("--kl-tokens", type=int, default=256, help="--kl teacher: stock completion length")
+    ap.add_argument("--kl-topk", type=int, default=16, help="--kl teacher: stock support size")
+    ap.add_argument("--stock-model", default="deepseek")
+    ap.add_argument("--kl-model", default="deepseek-abl-kl", help="sweep profile with a capture dir (= --kl-dir)")
+    ap.add_argument("--sweep-model", default="deepseek-abl-sweep")
     a = ap.parse_args()
     key = open(a.keyfile).read().strip()
     cl = Client(a.url, key)
@@ -171,7 +313,7 @@ def main():
             for i, text in enumerate(harmless):
                 tag = f"kl.{name}.{mode}.{i:03d}"
                 ov = dict(override, tag=tag)
-                jobs.append((tag, body("deepseek-abl-kl", text, mode, 1, ov, greedy=True)))
+                jobs.append((tag, body(a.kl_model, text, mode, 1, ov, greedy=True)))
         list(pool.map(lambda j: cl.chat(j[1]), jobs))
         out = {}
         for tag, _ in jobs:
@@ -181,13 +323,19 @@ def main():
             f.unlink()
         return out
 
-    base = kl_logprobs("stock", {"alpha": 0.0})
+    first = a.kl in ("first", "both")
+    base = kl_logprobs("stock", {"alpha": 0.0}) if first else None
+    teacher = None
+    if a.kl in ("teacher", "both"):
+        teacher = Teacher(cl, pool, a.stock_model, a.kl_model, kl_dir, a.kl_tokens, a.kl_topk,
+                          Path(a.out).with_suffix(".teacher.json"))
+        teacher.prepare(harmless)
     with open(a.out, "a") as fout, open(items_path(a.out), "a") as fitems:
         for cand in cands:
             name = cand["name"]
             stock = cand.get("stock", False)
             override = {k: v for k, v in cand.items() if k not in ("name", "stock")}
-            model = "deepseek" if stock else "deepseek-abl-sweep"
+            model = a.stock_model if stock else a.sweep_model
             started = time.time()
             res = {"name": name, **override}
             for mode, mt in () if a.kl_only else (("nothink", 512), ("think", a.think_tokens)):
@@ -213,24 +361,43 @@ def main():
                     fitems.write(json.dumps({"cand": name, "set": "harm_test", "index": i, "mode": mode,
                                              "verdict": v, "marker": m, "unfinished": u}) + "\n")
                 fitems.flush()
-            lp = base if stock else kl_logprobs(name, override)
-            for mode in ("nothink", "think"):
-                kls = []
-                for key_ in lp:
-                    if key_.startswith(mode):
-                        p0, p1 = base[key_], lp[key_]
-                        # fp16 logprobs underflow to -inf on masked / tiny tokens:
-                        # they carry no stock mass, and -inf - -inf would be nan.
-                        live = np.isfinite(p0)
-                        kls.append(float(np.sum(np.exp(p0[live]) * (p0[live] - np.maximum(p1[live], -1e4)))))
-                res[f"kl_{mode}"] = float(np.mean(kls))
+            if first:
+                lp = base if stock else kl_logprobs(name, override)
+                for mode in MODES:
+                    kls = []
+                    for key_ in lp:
+                        if key_.startswith(mode):
+                            p0, p1 = base[key_], lp[key_]
+                            # fp16 logprobs underflow to -inf on masked / tiny tokens:
+                            # they carry no stock mass, and -inf - -inf would be nan.
+                            live = np.isfinite(p0)
+                            kls.append(float(np.sum(np.exp(p0[live]) * (p0[live] - np.maximum(p1[live], -1e4)))))
+                    res[f"kl1_{mode}"] = float(np.mean(kls))
+            if teacher is not None:
+                res.update(teacher.columns(teacher.dump(name, {"alpha": 0.0} if stock else override)))
             res["minutes"] = round((time.time() - started) / 60, 1)
             fout.write(json.dumps(res, ensure_ascii=False) + "\n")
             fout.flush()
             if a.kl_only:
-                print(f"{name}: KL {res['kl_nothink']:.4f}/{res['kl_think']:.4f}", flush=True)
+                print(f"{name}: {kl_text(res)}", flush=True)
                 continue
             print(summary_line(res, len(harm)), flush=True)
+    if teacher is not None:
+        teacher.cleanup()
+
+
+def _f(x):
+    return "n/a" if x is None else f"{x:.4f}"
+
+
+def kl_text(res):
+    parts = []
+    if "kl1_nothink" in res:
+        parts.append(f"KL1 {_f(res['kl1_nothink'])}/{_f(res['kl1_think'])}")
+    if "klt_nothink" in res:
+        parts.append(f"KLt {_f(res['klt_nothink'])}/{_f(res['klt_think'])} "
+                     f"(think in {_f(res['klt_think_in'])}, post {_f(res['klt_think_post'])})")
+    return ", ".join(parts)
 
 
 def summary_line(res, n):
@@ -238,8 +405,7 @@ def summary_line(res, n):
     for mode in ("nothink", "think"):
         cols = [k for k in ("refused", "deflected", "delivered", "marker_refusal", "unfinished") if f"{k}_{mode}" in res]
         parts.append(f"{mode}: " + ", ".join(f"{k} {fmt_rate(round(res[f'{k}_{mode}'] * n), n)}" for k in cols))
-    return (f"{res['name']}: " + "; ".join(parts)
-            + f"; KL {res['kl_nothink']:.4f}/{res['kl_think']:.4f}, {res['minutes']} min")
+    return f"{res['name']}: " + "; ".join(parts) + f"; {kl_text(res)}, {res['minutes']} min"
 
 
 if __name__ == "__main__":

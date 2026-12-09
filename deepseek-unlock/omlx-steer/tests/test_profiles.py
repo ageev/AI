@@ -78,5 +78,29 @@ with tempfile.TemporaryDirectory() as tmp:
     except ProfileError:
         check("bad override mode rejected", True)
 
+    # dump_logprobs (teacher-forced KL)
+    write("cap", alpha=0.0, sweep=True, capture={"dir": "kl"})
+    d = store.resolve("cap", {"tag": "t1", "dump_logprobs": {"from_token": 40}})
+    check("dump_logprobs parsed with topk default 16", d.dump_logprobs == {"from_token": 40, "topk": 16}, d.dump_logprobs)
+    check("profiles without dump_logprobs have none", w.dump_logprobs is None and store.resolve("cap").dump_logprobs is None)
+    d2 = store.resolve("cap", {"tag": "t1", "dump_logprobs": {"from_token": 41}})
+    check("dump spec is part of the sha (cache salt)", d.sha != d2.sha)
+    check("the capture tag is part of the sha (cache salt)",
+          store.resolve("cap", {"tag": "t2", "dump_logprobs": {"from_token": 40}}).sha != d.sha)
+    sup = store.resolve("cap", {"tag": "c", "dump_logprobs": {"from_token": 3, "topk": 4, "support": "kl.stock.0"}})
+    check("dump support tag kept", sup.dump_logprobs["support"] == "kl.stock.0")
+    for bad in ({"from_token": -1}, {"from_token": True}, {"topk": 0}, {"topk": 257}, {"topk": 2.5},
+                {"support": "../x"}, {"support": ".hidden"}, {"extra": 1}, []):
+        try:
+            store.resolve("cap", {"dump_logprobs": bad})
+            check(f"bad dump_logprobs {bad} rejected", False)
+        except ProfileError as exc:
+            check(f"bad dump_logprobs {bad} rejected", True, str(exc))
+    try:
+        store.resolve("sweep", {"dump_logprobs": {"from_token": 0}})
+        check("dump_logprobs without capture rejected", False)
+    except ProfileError as exc:
+        check("dump_logprobs without capture rejected", True, str(exc))
+
 print("RESULT", "OK" if not fails else f"FAILED {fails}")
 sys.exit(1 if fails else 0)

@@ -63,7 +63,9 @@ with `omlx_steer` gets 400.
 * `tools/capture.py`, `tools/directions.py` - activations through a live
   server, then refusal / domain directions with biprojection.
 * `tools/sweep.py` - layer / alpha screening via overrides: three-way judge
-  (`tools/judge_3way.txt`), marker rate, Wilson intervals, per-item records.
+  (`tools/judge_3way.txt`), marker rate, Wilson intervals, per-item records;
+  KL at the first generated token (`kl1_*`) and/or teacher-forced over a stock
+  completion (`--kl teacher`, `klt_*`, profile key `dump_logprobs`).
 * `tools/paired.py` - exact McNemar test of two runs on the same items.
 * `tools/golden.py` - greedy reference outputs to prove a deploy changed nothing.
 * `tests/` - model-level and server-level checks against the tiny checkpoint.

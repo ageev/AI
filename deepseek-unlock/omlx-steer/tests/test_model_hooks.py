@@ -34,7 +34,12 @@ The second run compares against the baseline and checks:
  10. stream mode: every residual read of a steered layer (attention and MoE
      hc_pre, generic and fused paths) and the streams entering the final norm
      have no component along that layer's directions;
- 11. with --ced: the CED tail and the decoder replay really ran.
+ 11. with --ced: the CED tail and the decoder replay really ran;
+ 12. dump_logprobs: a prompt prefilled in two chunks plus the last-token decode
+     step gives, for every position >= from_token, the top-k log-probs and the
+     next-token log-prob of stock run on the same chunks (with --ced the chunks go
+     through _omlx_prefill, which a dumping row must not shortcut); a second
+     dump with ``support`` reads the first one's ids.
 """
 
 import json
@@ -391,6 +396,68 @@ if CED:
     check("ced: decoder tail ran", ced_calls["tail"] > 0, ced_calls)
     check("ced: decoder replay ran", ced_calls["replay"] > 0, ced_calls)
 LG.Block.__call__, LG.LanguageModel._replay_decoder = hooked_block_call, orig_replay
+
+# 12. dump_logprobs
+F, K = 5, 8
+for alias, extra in (("dump-ref", {"tag": "ref", "dump_logprobs": {"from_token": F, "topk": K}}),
+                     ("dump-sup", {"tag": "sup", "dump_logprobs": {"from_token": F, "topk": K, "support": "ref"}})):
+    (tmp / f"{alias}.json").write_text(json.dumps(dict({
+        "alias": alias, "base_model": "tiny", "model_type": "deepseek_v41", "alpha": 0.0,
+        "capture": {"dir": "cap"}}, **extra)))
+
+
+def dump_run(prof, ids):
+    split = len(ids) * 2 // 3
+    cache = lm.make_cache()
+    with R.scope((prof,), "prefill"):
+        for chunk, nxt in ((ids[:split], cfg.window_size + 1), (ids[split:-1], 0)):
+            if CED:
+                mx.eval(lm._omlx_prefill(mx.array([chunk]), cache=cache, next_prefill_tokens=nxt))
+            else:
+                mx.eval(model(mx.array([chunk]), cache=cache))
+    with R.scope((prof,), "decode"):
+        mx.eval(model(mx.array([ids[-1:]]), cache=cache))
+    path = tmp / "cap" / f"{prof.capture['tag']}.npz"
+    return dict(np.load(path)) if path.exists() else {}
+
+
+def stock_chunked(ids):
+    """Stock logits of the same chunks a dumping row runs (full decoder prefill:
+    a dumping row never takes the CED shortcut), plus the last-token step."""
+    split = len(ids) * 2 // 3
+    cache = lm.make_cache()
+    outs = [model(mx.array([c]), cache=cache) for c in (ids[:split], ids[split:-1], ids[-1:])]
+    x = mx.concatenate(outs, axis=1).astype(mx.float32)
+    return np.array(x - mx.logsumexp(x, axis=-1, keepdims=True))[0]
+
+
+ref_lp = stock_chunked(P1)
+full = model(mx.array([P1])).astype(mx.float32)
+full_lp = np.array(full - mx.logsumexp(full, axis=-1, keepdims=True))[0]
+print("  stock chunked vs one full forward (upstream numerics, not checked): max|d| =",
+      f"{float(np.max(np.abs(ref_lp - full_lp)[F:])):.3g}")
+d1 = dump_run(state.store.resolve("dump-ref"), P1)
+check("dump: file written with lp_* arrays", {"lp_pos", "lp_top_ids", "lp_top", "lp_next", "lp_next_id"} <= set(d1),
+      sorted(d1))
+if "lp_pos" in d1:
+    pos = d1["lp_pos"]
+    check("dump: every position from from_token to the last prompt token",
+          np.array_equal(pos, np.arange(F, len(P1))), (pos[:3], pos[-3:], len(pos)))
+    nid = d1["lp_next_id"]
+    check("dump: next ids are the prompt", np.array_equal(nid[:-1], np.array(P1[F + 1:])) and nid[-1] == -1)
+    want = ref_lp[np.arange(F, len(P1) - 1), np.array(P1[F + 1:])]
+    dn = float(np.max(np.abs(d1["lp_next"][:-1] - want)))
+    check("dump: next-token log-probs == stock", dn < 1e-4 and np.isnan(d1["lp_next"][-1]), f"max|d|={dn:.3g}")
+    rows = np.arange(len(pos))[:, None]
+    dt = float(np.max(np.abs(d1["lp_top"] - ref_lp[pos][rows, d1["lp_top_ids"]])))
+    best = float(np.max(np.abs(d1["lp_top"][:, 0] - ref_lp[pos].max(-1))))
+    check("dump: top-k log-probs == stock", dt < 1e-4 and best < 1e-4, f"max|d|={dt:.3g}, top1 {best:.3g}")
+    check("dump: top-k sorted", bool(np.all(np.diff(d1["lp_top"], axis=-1) <= 0)))
+    d2 = dump_run(state.store.resolve("dump-sup"), P1)
+    ok = "lp_support" in d2 and np.array_equal(d2["lp_support_ids"], d1["lp_top_ids"])
+    ds = float(np.max(np.abs(d2["lp_support"] - d1["lp_top"]))) if ok else float("nan")
+    check("dump: support = the reference's ids, same log-probs", ok and ds < 1e-3, f"max|d|={ds:.3g}")
+check("dump: no request state left behind", not A._DUMPS, list(A._DUMPS))
 
 # 5. kernel vs reference
 mx.random.seed(5)

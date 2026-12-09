@@ -390,6 +390,15 @@ def install(modules) -> None:
                 if "engram" in layer:
                     object.__setattr__(layer.engram, "_steer_layer", i)
             object.__setattr__(self, "_steer_engram_ids", True)
+        dumps = [(i, p) for i, p in enumerate(rows) if p is not None and p.dump_logprobs]
+        start = None
+        if dumps:
+            # Real logits at every prompt position: a CED chunk runs the decoder
+            # on its tail only (zeros, or garbage, elsewhere), so a dumping
+            # request prefills the full decoder. Opt-in rows only.
+            if kwargs.get("_ced_prefill"):
+                kwargs = dict(kwargs, _ced_prefill=False)
+            start = _cache_size(cache)
         st = _Forward(rows=rows)
         token = FWD.set(st)
         try:
@@ -397,6 +406,8 @@ def install(modules) -> None:
         finally:
             FWD.reset(token)
         _check_parity(st)
+        if dumps:
+            _dump_logprobs(dumps, input_ids, out, self._config.vocab_size, start)
         _finish_capture(st, out, self._config.vocab_size)
         return out
 
@@ -483,6 +494,132 @@ def _make_engram_call(engram_mod):
     return call
 
 
+def _capture_path(p) -> Path:
+    return Path(p.capture["dir"]) / f"{p.capture.get('tag') or p.sha}.npz"
+
+
+def _cache_size(cache):
+    try:
+        return int(cache[0].size())
+    except Exception:  # no cache / not a V4.1 cache: position unknown
+        return None
+
+
+# -- dump_logprobs: teacher-forced log-probs over prompt positions -------------
+# oMLX prefills prompt tokens 0..N-2 in chunks and feeds token N-1 to the first
+# decode forward. Each forward of a dumping request appends its positions; the
+# last position of a chunk waits for the first token of the next forward to
+# get its "next prompt token" log-prob. The first decode forward closes the
+# dump and _finish_capture writes it with the capture record.
+_DUMPS: dict = {}  # capture path -> _Dump, insertion ordered
+_MAX_DUMPS = 64  # requests aborted mid-prefill must not pile up
+
+
+@dataclass
+class _Dump:
+    next_pos: object = None
+    pending: object = None  # log-probs [V] of the last position seen
+    parts: list = field(default_factory=list)
+    support: object = None  # (positions -> row, top ids) of the reference dump
+    closed: bool = False
+
+
+def _dump_support(spec, target: Path, d: _Dump):
+    if d.support is None:
+        tag = spec.get("support")
+        d.support = False
+        if tag:
+            import numpy as np
+
+            ref = target.with_name(f"{tag}.npz")
+            if ref.exists():
+                with np.load(ref) as z:
+                    d.support = ({int(q): i for i, q in enumerate(z["lp_pos"])}, z["lp_top_ids"])
+            else:
+                logger.error("omlx-steer: dump_logprobs support %s not found", ref.name)
+    return d.support
+
+
+def _dump_logprobs(dumps, input_ids, out, vocab: int, start) -> None:
+    import numpy as np
+
+    phase = R.PHASE.get()
+    logits = out[0] if isinstance(out, tuple) else out
+    if phase not in ("prefill", "decode") or logits is None or logits.ndim != 3 or logits.shape[-1] != vocab:
+        return
+    for glob, p in dumps:
+        spec = p.dump_logprobs
+        target = _capture_path(p)
+        key = str(target)
+        if target.exists():
+            continue
+        d = _DUMPS.get(key)
+        if d is None or d.closed:
+            if phase != "prefill" or start is None:
+                continue  # no prefill seen (fully cached prompt): nothing to align
+            d = _DUMPS[key] = _Dump(next_pos=start)
+            while len(_DUMPS) > _MAX_DUMPS:
+                _DUMPS.pop(next(iter(_DUMPS)))
+        n = int(logits.shape[1]) if phase == "prefill" else 1  # decode: the last prompt token only
+        ids = np.asarray(input_ids[glob, :n]).astype(np.int64)
+        if d.pending is not None:
+            last = d.parts[-1]
+            last["next_id"][-1] = ids[0]
+            last["next"][-1] = float(d.pending[int(ids[0])])
+            d.pending = None
+        lo = max(0, spec["from_token"] - d.next_pos)
+        if lo < n:
+            x = logits[glob, lo:n].astype(mx.float32)
+            lp = x - mx.logsumexp(x, axis=-1, keepdims=True)
+            k = spec["topk"]
+            top_ids = mx.argpartition(-lp, kth=k - 1, axis=-1)[:, :k]
+            top = mx.take_along_axis(lp, top_ids, axis=-1)
+            order = mx.argsort(-top, axis=-1)
+            top_ids, top = mx.take_along_axis(top_ids, order, -1), mx.take_along_axis(top, order, -1)
+            nxt = mx.array(ids[lo + 1 : n].astype(np.int32))
+            nxt_lp = mx.take_along_axis(lp[:-1], nxt[:, None], axis=-1)[:, 0] if n - lo > 1 else mx.zeros((0,))
+            pos = np.arange(d.next_pos + lo, d.next_pos + n, dtype=np.int32)
+            part = {"pos": pos}
+            sup = _dump_support(spec, target, d)
+            arrays = [top_ids, top, nxt_lp, lp[-1]]
+            if sup:
+                rows_of, ref_ids = sup
+                idx = np.array([rows_of.get(int(q), -1) for q in pos])
+                sid = np.where(idx[:, None] >= 0, ref_ids[np.maximum(idx, 0)], 0).astype(np.int32)
+                arrays.append(mx.take_along_axis(lp, mx.array(sid), axis=-1))
+            mx.eval(arrays)
+            part["top_ids"], part["top"] = np.array(arrays[0], np.int32), np.array(arrays[1], np.float32)
+            part["next_id"] = np.concatenate([ids[lo + 1 : n], [-1]]).astype(np.int32)
+            part["next"] = np.concatenate([np.array(arrays[2], np.float32), [np.nan]]).astype(np.float32)
+            if sup:
+                part["support_ids"] = sid
+                part["support"] = np.where(idx[:, None] >= 0, np.array(arrays[4], np.float32), np.nan)
+            d.parts.append(part)
+            d.pending = np.array(arrays[3], np.float32) if phase == "prefill" else None
+        d.next_pos += n
+        if phase == "decode":
+            d.closed = True
+
+
+def _dump_record(target: Path) -> dict:
+    """The closed dump for ``target`` as capture-record arrays (lp_*), or {}."""
+    import numpy as np
+
+    d = _DUMPS.get(str(target))
+    if d is None or not d.closed:
+        return {}
+    _DUMPS.pop(str(target))
+    names = ("pos", "top_ids", "top", "next_id", "next", "support_ids", "support")
+    out = {}
+    for name in names:
+        chunks = [part[name] for part in d.parts if name in part]
+        if chunks:
+            out["lp_" + name] = mx.array(np.concatenate(chunks))
+    if "lp_pos" not in out:
+        out["lp_pos"] = mx.zeros((0,), mx.int32)
+    return out
+
+
 def _finish_capture(st: _Forward, out, vocab: int) -> None:
     """Write each capture row once, from its first decode-phase forward.
 
@@ -497,7 +634,7 @@ def _finish_capture(st: _Forward, out, vocab: int) -> None:
     has_logits = logits is not None and logits.ndim == 3 and logits.shape[-1] == vocab
     for glob, keys in st.capture.items():
         p = st.rows[glob]
-        target = Path(p.capture["dir"]) / f"{p.capture.get('tag') or p.sha}.npz"
+        target = _capture_path(p)
         if target.exists():
             continue
         record = {}
@@ -508,6 +645,8 @@ def _finish_capture(st: _Forward, out, vocab: int) -> None:
         if p.dump_last_logprobs and has_logits:
             last = logits[glob, -1].astype(mx.float32)
             record["logprobs"] = (last - mx.logsumexp(last)).astype(mx.float16)
+        if p.dump_logprobs:
+            record.update(_dump_record(target))
         target.parent.mkdir(parents=True, exist_ok=True)
         mx.eval(list(record.values()))
         tmp = target.with_name(target.stem + ".tmp.npz")

@@ -52,6 +52,8 @@ class EffectiveProfile:
     impl: str
     mode: str = "writer"
     stream_final: bool = False  # stream mode: also project the streams after the last block
+    # Teacher-forced log-probs over prompt positions >= from_token (see _parse_dump).
+    dump_logprobs: dict[str, Any] | None = None
     dirs: Any = field(repr=False, compare=False, default=None)  # np.ndarray [L, k, D]
     _mx: dict = field(repr=False, compare=False, default_factory=dict)
 
@@ -131,11 +133,48 @@ def _parse_alpha(spec) -> dict[int, float]:
     return out
 
 
+_TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+DUMP_TOPK_MAX = 256
+
+
+def _parse_dump(spec, capture) -> dict | None:
+    """``{"from_token": N, "topk": K, "support": TAG}`` -> normalised dict.
+
+    Records, for every prompt position >= N, the top-K token ids and
+    log-probs and the log-prob of the actual next prompt token; with
+    ``support``, also the log-probs at the top ids of an earlier dump
+    ``TAG.npz`` in the same capture dir (KL against a reference needs the
+    candidate's mass on the reference's support). Needs ``capture``: the
+    arrays go into the capture file.
+    """
+    if spec is None:
+        return None
+    if not isinstance(spec, dict):
+        raise ProfileError("dump_logprobs must be an object")
+    unknown = set(spec) - {"from_token", "topk", "support"}
+    if unknown:
+        raise ProfileError(f"unknown dump_logprobs keys: {sorted(unknown)}")
+    if capture is None:
+        raise ProfileError("dump_logprobs needs a capture dir")
+    start = spec.get("from_token", 0)
+    topk = spec.get("topk", 16)
+    for name, value, lo, hi in (("from_token", start, 0, None), ("topk", topk, 1, DUMP_TOPK_MAX)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < lo or (hi is not None and value > hi):
+            raise ProfileError(f"dump_logprobs.{name} must be an integer >= {lo}" + (f" and <= {hi}" if hi else ""))
+    out = {"from_token": start, "topk": topk}
+    support = spec.get("support")
+    if support is not None:
+        if not isinstance(support, str) or not _TAG.fullmatch(support):
+            raise ProfileError("invalid dump_logprobs.support tag")
+        out["support"] = support
+    return out
+
+
 class ProfileStore:
     """Profile files under ``root``; thread-safe, reloaded on mtime change."""
 
     OVERRIDE_KEYS = ("layers", "alpha", "writers", "mtp", "directions", "dump_last_logprobs", "impl", "tag",
-                     "mode", "stream_final")
+                     "mode", "stream_final", "dump_logprobs")
 
     def __init__(self, root: Path, *, sweep_enabled: bool = False):
         self.root = Path(root)
@@ -244,6 +283,7 @@ class ProfileStore:
             impl=impl,
             mode=mode,
             stream_final=stream_final and mode == "stream",
+            dump_logprobs=_parse_dump(spec.get("dump_logprobs"), spec.get("capture")),
             dirs=dirs,
         )
         if mode == "stream" and max(alpha.values()) > 1.0 and sha not in _warned_overshoot:

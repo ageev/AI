@@ -212,6 +212,60 @@ else:
 s, _, _ = chat("tiny-capture", P, max_tokens=1, extra={"omlx_steer": {"tag": "../evil"}})
 check("capture tag sanitized", s == 400, s)
 
+# -- dump_logprobs: teacher-forced log-probs over the prompt ---------------------------
+def post(path, body):
+    return call(path, body)[2]
+
+
+def completion(model, prompt, extra=None):
+    b = {"model": model, "prompt": prompt, "max_tokens": 1, "temperature": 0}
+    b.update(extra or {})
+    return call("/v1/completions", b)
+
+
+TEXT = f"dump {time.time_ns()}: " + " ".join(f"river{i} meets lake{i % 13}." for i in range(300))
+ids = post("/v1/tokenize", {"model": BASE, "prompt": TEXT})["tokens"]
+s, _, warm = completion(BASE, TEXT)  # the stock salt now caches this prompt
+F = len(ids) // 3
+
+
+def dump(tag, extra=None):
+    spec = dict({"from_token": F, "topk": 8}, **(extra or {}))
+    s, _, r = completion("tiny-capture", TEXT, {"omlx_steer": {"tag": tag, "dump_logprobs": spec}})
+    path = PROFILES / "capture" / f"{tag}.npz"
+    time.sleep(0.3)
+    data = dict(np.load(path)) if s == 200 and path.exists() else {}
+    path.unlink(missing_ok=True)
+    return s, r, data
+
+
+for tag in ("lpA", "lpB", "lpC"):
+    (PROFILES / "capture" / f"{tag}.npz").unlink(missing_ok=True)
+s, r, da = dump("lpA")
+cached = ((r or {}).get("usage") or {}).get("prompt_tokens_details", {}).get("cached_tokens")
+check("dump: 200 and arrays written", s == 200 and "lp_pos" in da, (s, sorted(da)))
+if "lp_pos" in da:
+    check("dump: a stock-cached prompt is still prefilled in full (salted cache)",
+          np.array_equal(da["lp_pos"], np.arange(F, len(ids))) and not cached, (cached, da["lp_pos"][:2], len(da["lp_pos"])))
+    check("dump: next ids are the prompt", np.array_equal(da["lp_next_id"][:-1], np.array(ids[F + 1:])))
+    s, _, db = dump("lpB")
+    check("dump: a second tag is complete and identical", "lp_pos" in db and all(
+        np.array_equal(da[k], db[k], equal_nan=True) for k in ("lp_pos", "lp_top_ids", "lp_top", "lp_next")))
+    np.savez(PROFILES / "capture" / "lpA.npz", **da)
+    s, _, dc = dump("lpC", {"support": "lpA"})
+    (PROFILES / "capture" / "lpA.npz").unlink(missing_ok=True)
+    check("dump: support reads the reference's ids", "lp_support" in dc and np.array_equal(dc["lp_support_ids"], da["lp_top_ids"])
+          and np.array_equal(dc["lp_support"], da["lp_top"]))
+    if len(sys.argv) > 5:
+        from transformers import PreTrainedTokenizerFast
+
+        tok = PreTrainedTokenizerFast.from_pretrained(sys.argv[5])
+        first = warm["choices"][0]["text"]
+        top = tok.decode([int(da["lp_top_ids"][-1, 0])])
+        check("dump: the last position predicts the first generated token", top == first, (top, first))
+s, _, _ = completion("tiny-capture", TEXT, {"omlx_steer": {"tag": "lpX", "dump_logprobs": {"topk": 999}}})
+check("dump: bad spec rejected", s == 400, s)
+
 # -- no engine reloads -----------------------------------------------------------------
 with LOG.open() as f:
     f.seek(log_start)

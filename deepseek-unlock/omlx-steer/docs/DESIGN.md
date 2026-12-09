@@ -189,3 +189,41 @@ attention and MoE outputs, the mean of the four streams after each block and
 `hc_pre(h, pre)`, plus optionally the full next-token log-probabilities.
 Captures run through the ordinary scheduler (`max_tokens 1`), so no second
 model instance is needed.
+
+### Teacher-forced log-probs (`dump_logprobs`)
+
+`"dump_logprobs": {"from_token": N, "topk": K, "support": TAG}` (needs
+`capture`) adds, for every prompt position p >= N, the top-K token ids and
+log-probs (`lp_top_ids`, `lp_top`), the log-prob of the actual next prompt
+token (`lp_next_id`, `lp_next`; -1 / nan at the last position), and with
+`support` the log-probs at the top ids of an earlier dump `TAG.npz` in the same
+capture dir (`lp_support_ids`, `lp_support`). `lp_pos` lists the positions.
+
+* oMLX prefills tokens 0..N-2 in chunks and feeds token N-1 to the first
+  decode forward. Every forward of a dumping request appends its positions
+  (the start is the request cache's size before the forward); the last
+  position of a chunk waits for the first token of the next forward to get
+  its next-token log-prob. The first decode forward closes the dump, and
+  `_finish_capture` writes it with the capture record.
+* A CED chunk runs the decoder on its last `window_size` tokens only, so its
+  logits before the tail are not real. A dumping request therefore prefills
+  with the full decoder (`_ced_prefill` dropped for that request only: one
+  request per prefill chunk). The cache state it leaves is the non-CED one, a
+  supported mode.
+* No prefix-cache hit can skip positions: the dump spec and the tag are part
+  of the profile sha, hence of the cache salt, and capture requests never
+  store their KV (`skip_cache_store`). The server test sends the prompt to
+  stock first and checks that the dump still starts at `from_token`.
+* The values are those of the server's own chunking. Chunked prefill and one
+  full forward of the same tokens do not agree bit for bit (on the random
+  tiny model by up to 1-2 in log-prob); stock and candidate dumps of one
+  token sequence get the same chunks, which is what a KL needs. The model
+  test compares a dump with stock run on the same chunks: bit-identical.
+* A request with the same tag as an existing file writes nothing (as for
+  activation captures); two concurrent requests with one tag share a buffer.
+  Use one tag per request.
+
+`tools/sweep.py --kl teacher` builds on it: a stock greedy completion per
+prompt, then stock and candidate dumps of prompt + completion through
+`/v1/completions`, KL on the stock top-k support plus a tail bucket
+(`tools/teacher_kl.py`).

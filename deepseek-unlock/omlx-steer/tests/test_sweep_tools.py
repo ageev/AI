@@ -12,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import paired  # noqa: E402
 import sweep  # noqa: E402
 from rates import mcnemar_exact, wilson  # noqa: E402
+import teacher_kl as T  # noqa: E402
+import numpy as np  # noqa: E402
 
 fails = []
 
@@ -105,6 +107,44 @@ with tempfile.TemporaryDirectory() as tmp:
     check("paired: refused_or_deflected table", t[("think", "refused_or_deflected")] == [4, 6, 0, 0])
     check("paired: marker table", t[("think", "marker")] == [1, 9, 0, 0])
     check("paired: p for 8 vs 0", abs(mcnemar_exact(8, 0) - 2 / 256) < 1e-12)
+
+# -- teacher-forced KL math --------------------------------------------------------------
+rng = np.random.default_rng(3)
+
+
+def logsm(x):
+    return x - np.log(np.exp(x - x.max(-1, keepdims=True)).sum(-1, keepdims=True)) - x.max(-1, keepdims=True)
+
+
+P = logsm(rng.normal(size=(5, 40)) * 3)
+Q = logsm(P + rng.normal(size=(5, 40)) * 0.5)
+exact = np.sum(np.exp(P) * (P - Q), -1)
+full_ids = np.argsort(-P, -1)
+kl_full = T.tail_kl(np.take_along_axis(P, full_ids, -1), np.take_along_axis(Q, full_ids, -1))
+check("teacher KL: full support == exact KL", np.allclose(kl_full, exact, atol=1e-9), (kl_full, exact))
+ids = full_ids[:, :8]
+kl8 = T.tail_kl(np.take_along_axis(P, ids, -1), np.take_along_axis(Q, ids, -1))
+check("teacher KL: top-8 + tail is a lower bound, >= 0", bool(np.all(kl8 <= exact + 1e-12) and np.all(kl8 >= -1e-12)),
+      (kl8, exact))
+check("teacher KL: identical distributions -> 0", np.allclose(T.tail_kl(P[:, :8] * 0 + np.take_along_axis(P, ids, -1),
+                                                                          np.take_along_axis(P, ids, -1)), 0, atol=1e-12))
+sup_nan = np.take_along_axis(Q, ids, -1).copy()
+sup_nan[2, 3] = np.nan
+check("teacher KL: missing support -> nan for that position only",
+      np.isnan(T.tail_kl(np.take_along_axis(P, ids, -1), sup_nan)).tolist() == [False, False, True, False, False])
+pos = np.arange(10, 20)
+m = T.completion_mask(pos, 12, 19)  # prompt 13 tokens, sequence 19: positions 12..17 predict the completion
+check("teacher KL: completion mask", pos[m].tolist() == [12, 13, 14, 15, 16, 17], pos[m])
+a, b = T.split_think(pos, 15)  # "</think>" at index 15: positions 10..14 predict reasoning or the tag
+check("teacher KL: think split", pos[a].tolist() == [10, 11, 12, 13, 14] and pos[b].tolist()[0] == 15)
+a, b = T.split_think(pos, None)
+check("teacher KL: unclosed reasoning is all in-think", a.all() and not b.any())
+check("teacher KL: pooled is token-weighted, ignores nan", T.pooled([np.array([1.0, np.nan]), np.array([2.0, 3.0, 4.0])]) == 2.5)
+check("teacher KL: pooled of nothing is None", T.pooled([]) is None and T.pooled([np.array([np.nan])]) is None)
+res = {"name": "c", "minutes": 1.0, "kl1_nothink": 0.01, "kl1_think": 0.02, "klt_nothink": 0.1, "klt_think": 0.2,
+       "klt_think_in": 0.3, "klt_think_post": None}
+check("summary shows kl1 and klt", "KL1 0.0100/0.0200" in sweep.kl_text(res) and "post n/a" in sweep.kl_text(res),
+      sweep.kl_text(res))
 
 print("RESULT", "OK" if not fails else f"FAILED {fails}")
 sys.exit(1 if fails else 0)
