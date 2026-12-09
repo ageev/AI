@@ -37,7 +37,7 @@ _by_request: "OrderedDict[str, Any]" = OrderedDict()
 _by_uid: "OrderedDict[tuple[int, int], Any]" = OrderedDict()
 _MAX = 8192
 
-stats = {"ambiguous_main": 0, "ambiguous_draft": 0, "steered_forwards": 0}
+stats = {"ambiguous_main": 0, "ambiguous_draft": 0, "steered_forwards": 0, "parity_errors": 0}
 
 
 class AmbiguousRows(RuntimeError):

@@ -79,6 +79,13 @@ stream mixing.
 
 All four main-model paths pass both writer outputs through `blk.sum_ranks`
 (a no-op without tensor parallelism) right before they enter the streams.
+The hook tells them apart by call parity per layer (even = attention, odd =
+MoE). Explicit tagging is not possible without new pins: the fused decode
+paths never call `blk.attn` / `blk.ffn` through `__call__` (`gemv_fp8_nb` on
+`att.wo_b`, `fused_decode_moe` on `blk.ffn`). A guard checks the assumption
+after every steered forward: a layer with an odd `sum_ranks` count is logged
+once at ERROR and counted in `stats.parity_errors` of
+`GET /v1/omlx-steer/status`.
 
 CED prefill (decoder half on the trailing window only, plus the replay of a
 skipped window) runs the decoder layers through `Block.__call__` with
@@ -108,7 +115,10 @@ keeps the stock path and makes every steering alias answer 503 (oMLX's
 
 `kernel.py` does `y - alpha * Rᵀ (R y)` for one token per threadgroup in one
 dispatch, `R` up to 4 orthonormal rows in fp32, alpha per row (0 = untouched
-copy). `impl: "mlx"` in a profile selects the MLX-ops reference.
+copy). `impl: "mlx"` in a profile selects the MLX-ops reference. One call
+projects all rows of a tensor with one implementation: if any projecting row
+asks for `"mlx"`, the whole call runs the reference (it is the reference; the
+kernel matches it within one bf16 step).
 
 ## Capture
 

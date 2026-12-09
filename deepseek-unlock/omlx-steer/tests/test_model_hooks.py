@@ -18,7 +18,11 @@ The second run compares against the baseline and checks:
   3. in a mixed batch the stock row is bit-identical to stock, and the steered
      row matches the same request decoded alone;
   4. writer outputs of a steered row have no component along the directions;
-  5. the Metal kernel matches the MLX reference.
+  5. the Metal kernel matches the MLX reference;
+  6. every steered forward called sum_ranks an even number of times per layer
+     (the attn / ffn parity guard never fired), and the guard does fire on an
+     odd count;
+  7. a mixed batch of impl "kernel" and impl "mlx" rows runs the MLX reference.
 """
 
 import json
@@ -135,12 +139,14 @@ for layer in range(n_total):
     dirs[layer] = q.T
 (tmp / "dirs").mkdir()
 np.savez(tmp / "dirs" / "t.npz", r=dirs)
-for alias, alpha in (("tiny-steer", 1.0), ("tiny-zero", 0.0)):
-    (tmp / f"{alias}.json").write_text(json.dumps({
+for alias, extra in (("tiny-steer", {"alpha": 1.0}), ("tiny-zero", {"alpha": 0.0}),
+                     ("tiny-steer-mlx", {"alpha": 1.0, "impl": "mlx"})):
+    (tmp / f"{alias}.json").write_text(json.dumps(dict({
         "alias": alias, "base_model": "tiny", "model_type": "deepseek_v41",
-        "directions": "dirs/t.npz", "layers": "all", "alpha": alpha}))
+        "directions": "dirs/t.npz", "layers": "all"}, **extra)))
 steer = state.store.resolve("tiny-steer")
 zero = state.store.resolve("tiny-zero")
+steer_mlx = state.store.resolve("tiny-steer-mlx")
 
 # 2. alpha 0 == stock
 with R.scope((zero,)):
@@ -200,6 +206,46 @@ for writer, layers in want.items():
     print(f"{'PASS' if not missing else 'FAIL'} {writer} writer projected on every layer" + (f", missing {missing}" if missing else ""))
     if missing:
         fails.append(f"{writer} coverage")
+
+# 7. mixed impl: the MLX reference wins
+impls = []
+orig_project = A.project
+
+
+def project_spy(y, dirs, alphas, impl="kernel"):
+    if sum(d is not None for d in dirs) == 2:
+        impls.append(impl)
+    return orig_project(y, dirs, alphas, impl=impl)
+
+
+with R.scope((steer,)):
+    _, cm1 = prefill(P1)
+with R.scope((steer_mlx,)):
+    _, cm2 = prefill(P2)
+t1_base = int(mx.argmax(base["prefill1"]))
+A.project = project_spy
+try:
+    with R.scope((steer, steer_mlx)):
+        batched([t1_base, t2], [cm1, cm2])
+finally:
+    A.project = orig_project
+ok = bool(impls) and set(impls) == {"mlx"}
+print(f"{'PASS' if ok else 'FAIL'} mixed kernel/mlx batch runs the reference ({len(impls)} calls, {sorted(set(impls))})")
+if not ok:
+    fails.append("mixed impl")
+
+# 6. attn / ffn parity guard
+ok = R.stats["parity_errors"] == 0
+print(f"{'PASS' if ok else 'FAIL'} parity guard silent on every real path, parity_errors={R.stats['parity_errors']}")
+if not ok:
+    fails.append("parity")
+before = R.stats["parity_errors"]
+odd = A._check_parity(A._Forward(rows=(steer,), calls={2: 4, 3: 1, 5: 3}))
+ok = odd == [3, 5] and R.stats["parity_errors"] == before + 1
+print(f"{'PASS' if ok else 'FAIL'} parity guard fires on odd counts {odd}")
+if not ok:
+    fails.append("parity guard")
+R.stats["parity_errors"] = before
 
 # 5. kernel vs reference
 mx.random.seed(5)

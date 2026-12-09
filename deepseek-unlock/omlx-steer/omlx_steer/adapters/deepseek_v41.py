@@ -80,19 +80,48 @@ class _Forward:
         return self.rows[self.offset : self.offset + self.n]
 
 
+def _impl(profiles, dirs) -> str:
+    """One implementation per projection call: the MLX reference if any
+    projecting row asks for it ("mlx" is the reference), else the kernel."""
+    if any(d is not None and p.impl == "mlx" for p, d in zip(profiles, dirs)):
+        return "mlx"
+    return "kernel"
+
+
 def _apply(st: _Forward, layer: int, y, writer: str):
     rows = st.active_rows()
-    dirs, alphas, impl = [], [], "kernel"
+    dirs, alphas = [], []
     for p in rows:
         d = None
         if p is not None and writer in p.writers:
             d = p.direction(layer)
-            impl = p.impl
         dirs.append(d)
         alphas.append(p.alpha_for(layer) if d is not None else 0.0)
     if all(d is None for d in dirs):
         return y
-    return project(y, dirs, alphas, impl=impl)
+    return project(y, dirs, alphas, impl=_impl(rows, dirs))
+
+
+_parity_logged = [False]
+
+
+def _check_parity(st: _Forward) -> list:
+    """Layers whose ``sum_ranks`` count in this forward is odd.
+
+    The attn / ffn split relies on every path calling ``sum_ranks`` exactly
+    twice per layer and row, attention first. The writer cannot be tagged
+    explicitly without new pins: the fused decode paths never call
+    ``blk.attn`` / ``blk.ffn`` through ``__call__`` (they run ``gemv_fp8_nb``
+    on ``att.wo_b`` and ``fused_decode_moe`` on ``blk.ffn`` directly).
+    """
+    odd = sorted(layer for layer, count in st.calls.items() if count % 2)
+    if odd:
+        R.stats["parity_errors"] += 1
+        if not _parity_logged[0]:
+            _parity_logged[0] = True
+            logger.error("omlx-steer: odd sum_ranks count in a steered forward, layers %s: the attn/ffn "
+                         "split is wrong for this path (counted in stats.parity_errors)", odd)
+    return odd
 
 
 def _capture_targets(st: _Forward):
@@ -209,14 +238,12 @@ def install(modules) -> None:
         stage = self.attn._layer - c.n_layers
 
         def proj(y, writer):
-            dirs, alphas, impl = [], [], "kernel"
+            dirs, alphas = [], []
             for p in rows:
                 d = p.mtp_direction(c.n_layers, stage) if p is not None and writer in p.writers else None
                 dirs.append(d)
                 alphas.append(p.alpha_for(c.n_layers + stage) if d is not None else 0.0)
-                if d is not None:
-                    impl = p.impl
-            return project(y, dirs, alphas, impl=impl)
+            return project(y, dirs, alphas, impl=_impl(rows, dirs))
 
         # Upstream DSparkBlock.__call__ with the two writer outputs projected.
         ap, ao, ac = hc_mixes(h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config)
@@ -262,6 +289,7 @@ def install(modules) -> None:
             out = orig_forward(self, input_ids, cache, inputs_embeds, token_types, **kwargs)
         finally:
             FWD.reset(token)
+        _check_parity(st)
         _finish_capture(st, out, self._config.vocab_size)
         return out
 
