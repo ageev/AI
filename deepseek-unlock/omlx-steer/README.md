@@ -63,7 +63,9 @@ with `omlx_steer` gets 400.
 * `tools/capture.py`, `tools/directions.py` - activations through a live
   server, then refusal / domain directions with biprojection. Options:
   `--sets-file` (own prompt sets), `--combine unit` (both modes weighted
-  equally), `--protect SET_A:SET_B` (keep a behaviour out of the direction).
+  equally), `--protect SET_A:SET_B` (keep a behaviour out of the direction),
+  `--think-tokens` / `--source block_mean_think` (activations averaged over
+  the first generated reasoning tokens, profile key `positions`).
 * `tools/sweep.py` - layer / alpha screening via overrides: three-way judge
   (`tools/judge_3way.txt`), marker rate, Wilson intervals, per-item records;
   KL at the first generated token (`kl1_*`) and/or teacher-forced over a stock

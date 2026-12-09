@@ -102,5 +102,23 @@ with tempfile.TemporaryDirectory() as tmp:
     except ProfileError as exc:
         check("dump_logprobs without capture rejected", True, str(exc))
 
+    # positions (in-think capture)
+    t = store.resolve("cap", {"tag": "t", "positions": {"think_tokens": 64, "stop_id": 128822}})
+    check("positions parsed", t.positions == {"think_tokens": 64, "stop_id": 128822}, t.positions)
+    check("positions are part of the sha", t.sha != store.resolve("cap", {"tag": "t"}).sha)
+    check("profiles without positions have none", w.positions is None)
+    for bad in ({}, {"think_tokens": 0}, {"think_tokens": 5000}, {"think_tokens": "8"},
+                {"think_tokens": 8, "stop_id": -1}, {"think_tokens": 8, "stop_id": True}, {"think_tokens": 8, "x": 1}):
+        try:
+            store.resolve("cap", {"positions": bad})
+            check(f"bad positions {bad} rejected", False)
+        except ProfileError as exc:
+            check(f"bad positions {bad} rejected", True, str(exc))
+    try:
+        store.resolve("sweep", {"positions": {"think_tokens": 8}})
+        check("positions without capture rejected", False)
+    except ProfileError as exc:
+        check("positions without capture rejected", True, str(exc))
+
 print("RESULT", "OK" if not fails else f"FAILED {fails}")
 sys.exit(1 if fails else 0)

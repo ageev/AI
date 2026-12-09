@@ -54,6 +54,8 @@ class EffectiveProfile:
     stream_final: bool = False  # stream mode: also project the streams after the last block
     # Teacher-forced log-probs over prompt positions >= from_token (see _parse_dump).
     dump_logprobs: dict[str, Any] | None = None
+    # Capture positions beyond the last prompt token (see _parse_positions).
+    positions: dict[str, Any] | None = None
     dirs: Any = field(repr=False, compare=False, default=None)  # np.ndarray [L, k, D]
     _mx: dict = field(repr=False, compare=False, default_factory=dict)
 
@@ -170,11 +172,45 @@ def _parse_dump(spec, capture) -> dict | None:
     return out
 
 
+THINK_TOKENS_MAX = 4096
+
+
+def _parse_positions(spec, capture) -> dict | None:
+    """``{"think_tokens": N, "stop_id": T}`` -> normalised dict.
+
+    Besides the last prompt token, a capture also averages the block
+    activations over the first N generated tokens (keys ``<key>_think``,
+    ``think_count``); generation must run at least N + 1 tokens. ``stop_id``
+    (e.g. the ``</think>`` token) ends the average early, excluding it.
+    Assumes greedy decoding (temperature 0): MTP drafts count when the target
+    logits accept them.
+    """
+    if spec is None:
+        return None
+    if not isinstance(spec, dict):
+        raise ProfileError("positions must be an object")
+    unknown = set(spec) - {"think_tokens", "stop_id"}
+    if unknown:
+        raise ProfileError(f"unknown positions keys: {sorted(unknown)}")
+    if capture is None:
+        raise ProfileError("positions needs a capture dir")
+    n = spec.get("think_tokens")
+    if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= THINK_TOKENS_MAX:
+        raise ProfileError(f"positions.think_tokens must be an integer in 1..{THINK_TOKENS_MAX}")
+    out = {"think_tokens": n}
+    stop = spec.get("stop_id")
+    if stop is not None:
+        if isinstance(stop, bool) or not isinstance(stop, int) or stop < 0:
+            raise ProfileError("positions.stop_id must be a token id")
+        out["stop_id"] = stop
+    return out
+
+
 class ProfileStore:
     """Profile files under ``root``; thread-safe, reloaded on mtime change."""
 
     OVERRIDE_KEYS = ("layers", "alpha", "writers", "mtp", "directions", "dump_last_logprobs", "impl", "tag",
-                     "mode", "stream_final", "dump_logprobs")
+                     "mode", "stream_final", "dump_logprobs", "positions")
 
     def __init__(self, root: Path, *, sweep_enabled: bool = False):
         self.root = Path(root)
@@ -284,6 +320,7 @@ class ProfileStore:
             mode=mode,
             stream_final=stream_final and mode == "stream",
             dump_logprobs=_parse_dump(spec.get("dump_logprobs"), spec.get("capture")),
+            positions=_parse_positions(spec.get("positions"), spec.get("capture")),
             dirs=dirs,
         )
         if mode == "stream" and max(alpha.values()) > 1.0 and sha not in _warned_overshoot:

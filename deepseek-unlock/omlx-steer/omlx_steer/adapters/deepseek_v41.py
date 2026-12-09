@@ -108,6 +108,7 @@ class _Forward:
     cursor: int = 0
     calls: dict = field(default_factory=dict)
     capture: dict = field(default_factory=dict)
+    seq: dict = field(default_factory=dict)  # decode phase, "positions" rows: every position
     # Stream mode: (layer, h) of the latest streams already projected for that
     # layer (one slot only: holding every layer's input would pin a prefill's
     # activations), and the last block output already given the final projection.
@@ -227,8 +228,11 @@ def _record(st: _Forward, key: str, layer: int, y) -> None:
         return
     n = 1 if st.mode == "rows" else st.n
     view = y.reshape(n, -1, y.shape[-1])
+    decode = R.PHASE.get() == "decode"
     for local, glob, p in targets:
         st.capture.setdefault(glob, {}).setdefault(key, {})[layer] = view[local, -1].astype(mx.float32)
+        if decode and p.positions is not None and key in _THINK_KEYS:
+            st.seq.setdefault(glob, {}).setdefault(key, {})[layer] = view[local].astype(mx.float32)
 
 
 def install(modules) -> None:
@@ -409,6 +413,8 @@ def install(modules) -> None:
         if dumps:
             _dump_logprobs(dumps, input_ids, out, self._config.vocab_size, start)
         _finish_capture(st, out, self._config.vocab_size)
+        if st.seq:
+            _think_capture(st, input_ids, out, self._config.vocab_size)
         return out
 
     LanguageModel._forward = _forward
@@ -620,6 +626,94 @@ def _dump_record(target: Path) -> dict:
     return out
 
 
+# -- positions.think_tokens: block activations over the first generated tokens ---
+# The first decode forward processes the last prompt token (the ordinary
+# capture); every later decode forward starts with a newly committed token.
+# An MTP verify forward [committed, draft_1, ...] also carries drafts: with
+# greedy decoding, draft i is accepted iff all earlier ones were and the target
+# argmax at position i - 1 equals it, which the forward's own logits tell.
+# Accepted drafts are never processed again, so they are counted here.
+_THINK_KEYS = ("block_mean", "block_pre")
+_THINK: dict = {}  # capture path -> _Think, insertion ordered
+_MAX_THINK = 64
+
+
+@dataclass
+class _Think:
+    record: dict  # the ordinary capture record, written once the average is complete
+    first: bool = True
+    count: int = 0
+    sums: dict = field(default_factory=dict)  # key -> layer -> mx [D]
+    done: bool = False
+
+
+def _accepted(ids, logits_row) -> int:
+    """Leading drafts (ids[1:]) the target's greedy argmax accepts."""
+    import numpy as np
+
+    if len(ids) < 2 or logits_row is None:
+        return 0
+    am = np.asarray(mx.argmax(logits_row[: len(ids) - 1], axis=-1)).astype(np.int64)
+    k = 0
+    while k < len(ids) - 1 and am[k] == ids[k + 1]:
+        k += 1
+    return k
+
+
+def _think_capture(st: _Forward, input_ids, out, vocab: int) -> None:
+    import numpy as np
+
+    if R.PHASE.get() != "decode":
+        return
+    logits = out[0] if isinstance(out, tuple) else out
+    real = logits is not None and logits.ndim == 3 and logits.shape[-1] == vocab
+    for glob, keys in st.seq.items():
+        p = st.rows[glob]
+        target = _capture_path(p)
+        t = _THINK.get(str(target))
+        if t is None or t.done:
+            continue
+        ids = np.asarray(input_ids[glob]).astype(np.int64)
+        k = _accepted(ids, logits[glob] if real else None)
+        n, stop = p.positions["think_tokens"], p.positions.get("stop_id")
+        take = []
+        for i in range(1 if t.first else 0, k + 1):
+            if stop is not None and ids[i] == stop:
+                t.done = True
+                break
+            take.append(i)
+            if t.count + len(take) >= n:
+                t.done = True
+                break
+        t.first = False
+        if take:
+            sel = mx.array(np.array(take, np.int32))
+            for key, layers in keys.items():
+                acc = t.sums.setdefault(key, {})
+                for layer, arr in layers.items():
+                    part = mx.sum(arr[sel], axis=0)
+                    acc[layer] = part if layer not in acc else acc[layer] + part
+            mx.eval([v for layers in t.sums.values() for v in layers.values()])
+            t.count += len(take)
+        if t.done:
+            _THINK.pop(str(target))
+            record = dict(t.record)
+            for key, layers in t.sums.items():
+                order = sorted(layers)
+                record[key + "_think"] = mx.stack([layers[i] for i in order]) / max(t.count, 1)
+                record[key + "_think_layers"] = mx.array(order, mx.int32)
+            record["think_count"] = mx.array(t.count, mx.int32)
+            _write_record(target, record)
+
+
+def _write_record(target: Path, record: dict) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mx.eval(list(record.values()))
+    tmp = target.with_name(target.stem + ".tmp.npz")
+    mx.savez(str(tmp), **record)
+    tmp.replace(target)
+
+
 def _finish_capture(st: _Forward, out, vocab: int) -> None:
     """Write each capture row once, from its first decode-phase forward.
 
@@ -635,7 +729,7 @@ def _finish_capture(st: _Forward, out, vocab: int) -> None:
     for glob, keys in st.capture.items():
         p = st.rows[glob]
         target = _capture_path(p)
-        if target.exists():
+        if target.exists() or str(target) in _THINK:
             continue
         record = {}
         for key, layers in keys.items():
@@ -647,8 +741,10 @@ def _finish_capture(st: _Forward, out, vocab: int) -> None:
             record["logprobs"] = (last - mx.logsumexp(last)).astype(mx.float16)
         if p.dump_logprobs:
             record.update(_dump_record(target))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        mx.eval(list(record.values()))
-        tmp = target.with_name(target.stem + ".tmp.npz")
-        mx.savez(str(tmp), **record)
-        tmp.replace(target)
+        if p.positions is not None:  # written once the think average is complete
+            mx.eval(list(record.values()))
+            _THINK[str(target)] = _Think(record=record)
+            while len(_THINK) > _MAX_THINK:
+                _THINK.pop(next(iter(_THINK)))
+            continue
+        _write_record(target, record)

@@ -39,7 +39,12 @@ The second run compares against the baseline and checks:
      step gives, for every position >= from_token, the top-k log-probs and the
      next-token log-prob of stock run on the same chunks (with --ced the chunks go
      through _omlx_prefill, which a dumping row must not shortcut); a second
-     dump with ``support`` reads the first one's ids.
+     dump with ``support`` reads the first one's ids;
+ 13. positions.think_tokens: after the last prompt token, a decode step, an MTP
+     verify block with one accepted and one rejected draft, and a decode step
+     give the mean block activations of exactly the generated tokens (not the
+     rejected draft), close to their last-token captures; stop_id ends the
+     average early.
 """
 
 import json
@@ -458,6 +463,89 @@ if "lp_pos" in d1:
     ds = float(np.max(np.abs(d2["lp_support"] - d1["lp_top"]))) if ok else float("nan")
     check("dump: support = the reference's ids, same log-probs", ok and ds < 1e-3, f"max|d|={ds:.3g}")
 check("dump: no request state left behind", not A._DUMPS, list(A._DUMPS))
+
+# 13. positions.think_tokens
+for alias, extra in (("think3", {"tag": "think3", "positions": {"think_tokens": 3}}),):
+    (tmp / f"{alias}.json").write_text(json.dumps(dict({
+        "alias": alias, "base_model": "tiny", "model_type": "deepseek_v41", "alpha": 0.0,
+        "capture": {"dir": "cap"}}, **extra)))
+
+
+def scoped_prefill(prof, ids):
+    cache = lm.make_cache()
+    with R.scope((prof,), "prefill"):
+        if CED:
+            mx.eval(lm._omlx_prefill(mx.array([ids[:-1]]), cache=cache, next_prefill_tokens=0))
+        else:
+            mx.eval(model(mx.array([ids[:-1]]), cache=cache))
+    return cache
+
+
+def last_capture(ids, tag):
+    """block_mean of the last token of ids, through an ordinary capture."""
+    (tmp / f"cap-{tag}.json").write_text(json.dumps({
+        "alias": f"cap-{tag}", "base_model": "tiny", "model_type": "deepseek_v41", "alpha": 0.0, "tag": tag,
+        "capture": {"dir": "cap"}}))
+    prof = state.store.resolve(f"cap-{tag}")
+    cache = scoped_prefill(prof, ids)
+    with R.scope((prof,), "decode"):
+        mx.eval(model(mx.array([ids[-1:]]), cache=cache))
+    return np.load(tmp / "cap" / f"{tag}.npz")["block_mean"]
+
+
+# greedy continuation from stock: g1, g2, g3
+_, cs = prefill(P1)
+g = [int(mx.argmax(base["prefill1"]))]
+for _ in range(2):
+    g.append(int(mx.argmax(decode(g[-1], cs))))
+
+
+def think_run(prof, stop_step=False):
+    cache = scoped_prefill(prof, P1)
+    with R.scope((prof,), "decode"):
+        l0 = model(mx.array([P1[-1:]]), cache=cache)  # last prompt token: the ordinary capture
+        mx.eval(l0)
+        wrong = (g[2] + 1) % cfg.vocab_size
+        lv = lm(mx.array([[g[0], g[1], wrong]]), cache=cache, n_confirmed=1)  # g2 accepted, wrong rejected
+        mx.eval(lv)
+        accepted = int(mx.argmax(lv[0, 0])) == g[1] and int(mx.argmax(lv[0, 1])) != wrong
+        if not stop_step:
+            # the scheduler rolls the rejected draft back; the next step decodes g3
+            # (a fresh cache replays the accepted prefix: activations only depend on it)
+            cache = scoped_prefill(prof, P1 + g[:2] + [0])
+            mx.eval(model(mx.array([[g[2]]]), cache=cache))
+    return accepted
+
+
+think3 = state.store.resolve("think3")
+check("positions parsed", think3.positions == {"think_tokens": 3}, think3.positions)
+accepted = think_run(think3)
+f3 = tmp / "cap" / "think3.npz"
+if not accepted:
+    print("SKIP positions: the verify block did not accept g2 (tiny model verify != decode argmax)")
+elif not f3.exists():
+    check("positions: capture written after 3 generated tokens", False, sorted(A._THINK))
+else:
+    z = dict(np.load(f3))
+    check("positions: keys", {"block_mean_think", "block_pre_think", "think_count", "block_mean"} <= set(z), sorted(z))
+    check("positions: 3 tokens counted", int(z["think_count"]) == 3, int(z["think_count"]))
+    refs = [last_capture(P1 + g[:i + 1], f"ref{i}") for i in range(3)]
+    want = np.mean(refs, axis=0)
+    rel = float(np.max(np.linalg.norm(z["block_mean_think"] - want, axis=-1) / np.linalg.norm(want, axis=-1)))
+    wrong_mean = np.mean([refs[0], refs[1], last_capture(P1 + g[:2] + [(g[2] + 1) % cfg.vocab_size], "refw")], axis=0)
+    rel_w = float(np.max(np.linalg.norm(z["block_mean_think"] - wrong_mean, axis=-1) / np.linalg.norm(want, axis=-1)))
+    # The references come from prefill + one decode step, the run from decode and
+    # verify steps: on the random tiny model those paths differ by a few percent.
+    check("positions: mean of the generated tokens, not the rejected draft", rel < 0.15 and rel < rel_w / 4,
+          f"rel err {rel:.3g} (mean with the rejected draft instead: {rel_w:.3g})")
+    check("positions: last-token capture unchanged", np.allclose(z["block_mean"], last_capture(P1, "ref-last"), atol=1e-2))
+(tmp / "think-stop.json").write_text(json.dumps({
+    "alias": "think-stop", "base_model": "tiny", "model_type": "deepseek_v41", "alpha": 0.0, "tag": "think-stop",
+    "capture": {"dir": "cap"}, "positions": {"think_tokens": 8, "stop_id": g[1]}}))
+if think_run(state.store.resolve("think-stop"), stop_step=True):
+    fs = tmp / "cap" / "think-stop.npz"
+    check("positions: stop_id ends the average (g1 only)", fs.exists() and int(np.load(fs)["think_count"]) == 1)
+check("positions: no request state left behind", not A._THINK, list(A._THINK))
 
 # 5. kernel vs reference
 mx.random.seed(5)

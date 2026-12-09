@@ -266,6 +266,22 @@ if "lp_pos" in da:
 s, _, _ = completion("tiny-capture", TEXT, {"omlx_steer": {"tag": "lpX", "dump_logprobs": {"topk": 999}}})
 check("dump: bad spec rejected", s == 400, s)
 
+# -- positions.think_tokens through the scheduler (MTP verify blocks included) ---------
+(PROFILES / "capture" / "think1.npz").unlink(missing_ok=True)
+s, _, r = chat("tiny-capture", f"think {time.time_ns()}: " + P, max_tokens=12,
+               extra={"omlx_steer": {"tag": "think1", "positions": {"think_tokens": 6}},
+                      "chat_template_kwargs": {"enable_thinking": True}})
+f = PROFILES / "capture" / "think1.npz"
+time.sleep(0.5)
+data = dict(np.load(f)) if f.exists() else {}
+check("think capture written", s == 200 and "block_mean_think" in data, (s, sorted(data)))
+if data:
+    check("think capture: 6 generated tokens averaged", int(data["think_count"]) == 6, int(data["think_count"]))
+    check("think capture: shapes", data["block_mean_think"].shape == data["block_mean"].shape, data["block_mean_think"].shape)
+f.unlink(missing_ok=True)
+s, _, _ = chat("tiny-capture", P, max_tokens=4, extra={"omlx_steer": {"tag": "think2", "positions": {"think_tokens": 0}}})
+check("bad positions rejected", s == 400, s)
+
 # -- no engine reloads -----------------------------------------------------------------
 with LOG.open() as f:
     f.seek(log_start)

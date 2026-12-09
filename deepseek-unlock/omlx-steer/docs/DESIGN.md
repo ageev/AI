@@ -227,3 +227,25 @@ capture dir (`lp_support_ids`, `lp_support`). `lp_pos` lists the positions.
 prompt, then stock and candidate dumps of prompt + completion through
 `/v1/completions`, KL on the stock top-k support plus a tail bucket
 (`tools/teacher_kl.py`).
+
+### In-think positions (`positions`)
+
+`"positions": {"think_tokens": N, "stop_id": T}` (needs `capture`) also
+averages `block_mean` and `block_pre` over the first N generated tokens
+(`block_mean_think`, `block_pre_think`, `think_count`), stopping early at
+`stop_id` (the `</think>` token, excluded). The ordinary last-prompt-token
+record is kept and the file is written once the average is complete; a
+request that ends first writes nothing (`capture.py` reports it).
+
+* The first decode forward processes the last prompt token; every later
+  decode forward starts with a newly committed token. During the decode
+  phase the block wrappers keep every position of these rows (`_Forward.seq`).
+* An MTP verify forward `[committed, draft_1, ...]` also carries drafts, and
+  an accepted draft is never processed again, so it must be counted from
+  this forward. With greedy decoding (what `capture.py` sends) draft i is
+  accepted iff the earlier drafts were and the target argmax at position
+  i - 1 equals it, which the forward's own logits tell; rejected drafts are
+  left out. Sampling would break that rule: use temperature 0.
+* The model test runs a verify block with one accepted and one rejected
+  draft and compares the average with last-token captures of the same
+  tokens; the server test runs it through the scheduler with MTP on.

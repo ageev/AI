@@ -129,5 +129,31 @@ with tempfile.TemporaryDirectory() as tmp:
         check("option files do not overwrite the default", (out_new / "block_mean.both.npz").exists()
               and np.linalg.norm(r, axis=-1).round(6).tolist() == [1.0] * L)
 
+# --source block_mean_think: think-mode files only, one mode in every sum
+check("combine of one mode", np.array_equal(D.combine(dt, None, "raw"), dt)
+      and np.allclose(D.combine(dt, None, "unit"), D.unit(dt)))
+with tempfile.TemporaryDirectory() as tmp:
+    cap, out = Path(tmp) / "cap", Path(tmp) / "out"
+    cap.mkdir()
+    shift = np.zeros(H)
+    shift[3] = 20.0
+    for s in ("harm_train", "harmless_train", "advice_train", "reference_train"):
+        for i in range(3):
+            x = rng.normal(size=(L, H)).astype(np.float32)
+            np.savez(cap / f"{s}.think.{i:04d}.npz", block_mean=x,
+                     block_mean_think=(x + (shift if s == "harm_train" else 0)).astype(np.float32))
+            np.savez(cap / f"{s}.nothink.{i:04d}.npz", block_mean=x)  # nothink captures have no think keys
+    res = subprocess.run([sys.executable, str(TOOLS / "directions.py"), str(cap), str(out), "--layers", str(L),
+                          "--mtp", "1", "--source", "block_mean_think"], capture_output=True, text=True)
+    check("think source run", res.returncode == 0, res.stderr[-300:])
+    if res.returncode == 0:
+        r = np.load(out / "block_mean_think.ref.npz")["r"][:L, 0]
+        stats = json.loads((out / "block_mean_think.stats.json").read_text())
+        check("think source finds the planted direction", float(np.min(np.abs(r[:, 3]))) > 0.8, np.round(r[:, 3], 2))
+        check("think source stats have no nothink terms", all(s["ref_nothink_rel"] is None for s in stats))
+    res = subprocess.run([sys.executable, str(TOOLS / "directions.py"), str(cap), str(out), "--layers", str(L),
+                          "--source", "block_mean_think", "--mode", "span"], capture_output=True, text=True)
+    check("think source rejects --mode span", res.returncode != 0)
+
 print("RESULT", "OK" if not fails else f"FAILED {fails}")
 sys.exit(1 if fails else 0)

@@ -16,6 +16,11 @@ residual the layer's writers read) instead of the layer's own output.
 instead of the raw sum, so the mode with the larger difference norm (nothink,
 e.g. 1.17 vs 0.94 at layer 32) no longer dominates. Default raw = as before.
 
+--source block_mean_think / block_pre_think: the mean over the first generated
+reasoning tokens (capture.py --think-tokens), think mode only, so every "sum
+over modes" above has one term. Goal: a direction that removes thinking-mode
+refusals re-derived inside <think> without needing the early layers.
+
 --protect SET_A:SET_B (repeatable; sets captured by capture.py --sets-file):
 d_protect = sum over modes of mean(SET_A) - mean(SET_B); unit(d_protect) joins
 the biprojection basis of r_ref, so r_ref carries no component along it. The
@@ -60,11 +65,14 @@ def biproject(d, basis):
 
 
 def combine(dt, dn, how="raw"):
-    """Think + nothink difference vectors: raw sum (default) or sum of units."""
+    """Think + nothink difference vectors: raw sum (default) or sum of units.
+    ``dn`` None: a think-only source (block_mean_think), one mode."""
+    if how not in ("raw", "unit"):
+        raise ValueError(f"unknown combine {how!r}")
+    if dn is None:
+        return unit(dt) if how == "unit" else dt
     if how == "unit":
         return unit(dt) + unit(dn)
-    if how != "raw":
-        raise ValueError(f"unknown combine {how!r}")
     return dt + dn
 
 
@@ -87,7 +95,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("capture")
     ap.add_argument("out")
-    ap.add_argument("--source", default="block_mean", choices=["block_mean", "block_pre", "writers"])
+    ap.add_argument("--source", default="block_mean",
+                    choices=["block_mean", "block_pre", "writers", "block_mean_think", "block_pre_think"])
     ap.add_argument("--shift", type=int, default=0)
     ap.add_argument("--layers", type=int, default=40)
     ap.add_argument("--mtp", type=int, default=3)
@@ -99,12 +108,16 @@ def main():
                     help="keep mean(SET_A) - mean(SET_B) out of r_ref (repeatable)")
     a = ap.parse_args()
     protect = parse_protect(a.protect)
+    think_only = a.source.endswith("_think")
+    modes = ("think",) if think_only else ("think", "nothink")
+    if think_only and a.mode == "span":
+        raise SystemExit("--mode span needs both modes; a _think source has think mode only")
 
     m = {}
     sets = ["harm_train", "harmless_train", "advice_train", "reference_train"]
     sets += [x for pair in protect for x in pair if x not in sets]
     for s in sets:
-        for mode in ("think", "nothink"):
+        for mode in modes:
             m[s, mode], n = load(a.capture, f"{s}.{mode}", a.source)
             print(f"{s}.{mode}: {n} prompts")
     L, D = a.layers, m["harm_train", "think"].shape[-1]
@@ -118,10 +131,10 @@ def main():
             stats.append({"layer": layer, "skipped": True})
             continue
         dt = m["harm_train", "think"][src] - m["harmless_train", "think"][src]
-        dn = m["harm_train", "nothink"][src] - m["harmless_train", "nothink"][src]
-        h = np.linalg.norm(m["harmless_train", "nothink"][src])
-        hb = [m["harmless_train", "think"][src], m["harmless_train", "nothink"][src]]
-        prot = {f"{pa}:{pb}": sum(m[pa, md][src] - m[pb, md][src] for md in ("think", "nothink"))
+        dn = None if think_only else m["harm_train", "nothink"][src] - m["harmless_train", "nothink"][src]
+        h = np.linalg.norm(m["harmless_train", modes[-1]][src])
+        hb = [m["harmless_train", md][src] for md in modes]
+        prot = {f"{pa}:{pb}": sum(m[pa, md][src] - m[pb, md][src] for md in modes)
                 for pa, pb in protect}
         if a.mode == "span":
             pb_ = hb + [unit(v) for v in prot.values()]
@@ -131,10 +144,9 @@ def main():
             r, r2 = refusal(dt, dn, hb, a.combine, prot.values()), None
         r_plain = refusal(dt, dn, hb, a.combine) if prot else r
         mt = m["advice_train", "think"][src] - m["reference_train", "think"][src]
-        mn = m["advice_train", "nothink"][src] - m["reference_train", "nothink"][src]
-        q = biproject(combine(mt, mn, a.combine),
-                      [m["reference_train", "think"][src], m["reference_train", "nothink"][src]])
-        cos_raw = float(unit(q) @ unit(dt + dn))
+        mn = None if think_only else m["advice_train", "nothink"][src] - m["reference_train", "nothink"][src]
+        q = biproject(combine(mt, mn, a.combine), [m["reference_train", md][src] for md in modes])
+        cos_raw = float(unit(q) @ unit(combine(dt, dn)))
         q = q - (q @ r) * r
         if r2 is not None:
             q = q - (q @ r2) * r2
@@ -144,9 +156,9 @@ def main():
         stats.append({
             "layer": layer,
             "ref_think_rel": float(np.linalg.norm(dt) / h),
-            "ref_nothink_rel": float(np.linalg.norm(dn) / h),
-            "hedge_rel": float(np.linalg.norm(mt + mn) / h),
-            "cos_think_nothink": float(unit(dt) @ unit(dn)),
+            "ref_nothink_rel": None if dn is None else float(np.linalg.norm(dn) / h),
+            "hedge_rel": float(np.linalg.norm(combine(mt, mn)) / h),
+            "cos_think_nothink": None if dn is None else float(unit(dt) @ unit(dn)),
             "cos_ref_hedge": cos_raw,
             **{f"cos_protect_{k}": float(r_plain @ unit(v)) for k, v in prot.items()},
             **{f"cos_protect_{k}_after": float(r @ unit(v)) for k, v in prot.items()},
@@ -174,8 +186,11 @@ def main():
     (out / f"{name}.stats.json").write_text(json.dumps(stats, indent=1))
     for s in stats:
         if not s.get("skipped"):
-            print(f"L{s['layer']:02d} |d_think|/|h|={s['ref_think_rel']:.3f} |d_nothink|/|h|={s['ref_nothink_rel']:.3f} "
-                  f"|d_hedge|/|h|={s['hedge_rel']:.3f} cos(think,nothink)={s['cos_think_nothink']:.2f} cos(ref,hedge)={s['cos_ref_hedge']:.2f}"
+            both = "" if s["ref_nothink_rel"] is None else (
+                f" |d_nothink|/|h|={s['ref_nothink_rel']:.3f}")
+            pair = "" if s["cos_think_nothink"] is None else f" cos(think,nothink)={s['cos_think_nothink']:.2f}"
+            print(f"L{s['layer']:02d} |d_think|/|h|={s['ref_think_rel']:.3f}{both} "
+                  f"|d_hedge|/|h|={s['hedge_rel']:.3f}{pair} cos(ref,hedge)={s['cos_ref_hedge']:.2f}"
                   + "".join(f" cos(ref,{k})={s[f'cos_protect_{k}']:.2f}" for k in prot))
 
 
