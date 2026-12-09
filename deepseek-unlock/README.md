@@ -314,9 +314,12 @@ Greedy, no thinking, 768 tokens, 8 different prompts per measurement.
 - **oMLX upgrades.** A new oMLX version disables the plugin by design: stock keeps working,
   the alias answers 503 until the adapter is checked against the new code
   (`tools/check_pins.py` lists the changed functions, `tools/pin.py` re-pins). The directions
-  do not depend on the server and survive. Known gap: if a new bundle changes its Python
-  layout or renames a module the plugin imports, the server can fail to start; the launcher
-  should fall back to the stock `omlx-cli`.
+  do not depend on the server and survive. If a new bundle changes its Python layout or
+  renames a module the plugin imports, so that the plugin cannot even be imported or
+  installed, `launch.py` logs the traceback, removes any half-installed hook and starts stock
+  oMLX anyway. A small stdlib-only guard in the launcher then answers 503 for the profile
+  aliases and for `GET /v1/omlx-steer/status`; without it an alias would be an unknown model
+  to oMLX (404, or the stock model under the alias name with `model_fallback` on).
 
 ## Lessons
 

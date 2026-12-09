@@ -3,10 +3,23 @@
 Equivalent to ``omlx-cli <args>`` plus the steering hooks. Environment:
   OMLX_STEER_PROFILES  profiles directory (default ~/omlx-steer-data/profiles)
   OMLX_STEER_SWEEP=1   enable sweep profiles and request overrides
+
+If the plugin cannot be imported or installed (renamed module, changed Python
+layout in a new oMLX bundle, a bug), the traceback is logged at ERROR and
+stock oMLX starts anyway, with every hook removed. A small guard written in
+this file alone (stdlib only, so it survives a broken plugin) then answers
+503 for every profile alias and for GET /v1/omlx-steer/status. Without it an
+alias would be an unknown model to oMLX: 404, or, with oMLX's model_fallback
+on, a silent answer from the stock model under the alias name.
 """
+import importlib.abc
+import importlib.util
+import json
 import logging
+import os
 import runpy
 import sys
+from pathlib import Path
 
 # Own handler: oMLX configures the root logger later; propagating would print
 # every steering line twice.
@@ -17,8 +30,105 @@ _log.addHandler(_handler)
 _log.setLevel(logging.INFO)
 _log.propagate = False
 
-import omlx_steer  # noqa: E402
+_POST_PATHS = ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses")
 
-omlx_steer.install()
+
+def _profiles_dir():
+    return Path(os.environ.get("OMLX_STEER_PROFILES") or Path.home() / "omlx-steer-data" / "profiles")
+
+
+class _Guard:
+    """ASGI middleware: 503 for steering aliases while the plugin is not installed."""
+
+    def __init__(self, app, *, reason, root):
+        self.app, self.reason, self.root = app, reason, root
+
+    def _aliases(self):
+        return {p.stem for p in self.root.glob("*.json")} if self.root.is_dir() else set()
+
+    async def _send_json(self, send, status, payload):
+        body = json.dumps(payload).encode()
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+    def _error(self, model):
+        return {"error": {"message": f"steering model '{model}' is not available: omlx-steer failed to load "
+                                     f"({self.reason})", "type": "omlx_steer"}}
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path, method = scope.get("path", ""), scope.get("method", "")
+        if method == "GET" and path == "/v1/omlx-steer/status":
+            return await self._send_json(send, 503, {"failed": {"launch": self.reason}, "aliases": {}})
+        if method == "GET" and path.startswith("/v1/models/") and path[len("/v1/models/"):] in self._aliases():
+            return await self._send_json(send, 503, self._error(path[len("/v1/models/"):]))
+        if method != "POST" or path not in _POST_PATHS:
+            return await self.app(scope, receive, send)
+        chunks, messages, more = [], [], True
+        while more:
+            message = await receive()
+            messages.append(message)
+            if message["type"] != "http.request":
+                break
+            chunks.append(message.get("body", b""))
+            more = message.get("more_body", False)
+        try:
+            model = json.loads(b"".join(chunks)).get("model")
+        except Exception:
+            model = None
+        if isinstance(model, str) and model in self._aliases():
+            return await self._send_json(send, 503, self._error(model))
+
+        async def replay():
+            return messages.pop(0) if messages else await receive()
+
+        return await self.app(scope, replay, send)
+
+
+class _ServerHook(importlib.abc.MetaPathFinder):
+    """Adds the guard to omlx.server.app right after that module is imported."""
+
+    def __init__(self, reason):
+        self.reason, self.busy = reason, False
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname != "omlx.server" or self.busy:
+            return None
+        self.busy = True
+        try:
+            spec = importlib.util.find_spec(fullname)
+        finally:
+            self.busy = False
+        if spec is None or spec.loader is None:
+            return spec
+        original = spec.loader.exec_module
+
+        def exec_module(module):
+            original(module)
+            try:
+                module.app.add_middleware(_Guard, reason=self.reason, root=_profiles_dir())
+                _log.error("omlx-steer: plugin not loaded; steering aliases answer 503")
+            except Exception:
+                _log.exception("omlx-steer: 503 guard not installed; aliases are unknown models to oMLX")
+
+        spec.loader.exec_module = exec_module
+        return spec
+
+
+def _install_plugin():
+    saved = list(sys.meta_path)
+    try:
+        import omlx_steer
+
+        omlx_steer.install()
+    except Exception as exc:
+        _log.exception("omlx-steer: install failed, starting stock oMLX without steering")
+        sys.meta_path[:] = saved  # drop any half-installed import hooks
+        sys.meta_path.insert(0, _ServerHook(f"{type(exc).__name__}: {exc}"[:300]))
+
+
+_install_plugin()
 sys.argv = ["omlx.cli", *sys.argv[1:]]
 runpy.run_module("omlx.cli", run_name="__main__", alter_sys=True)
