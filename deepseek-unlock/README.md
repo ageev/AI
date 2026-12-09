@@ -256,7 +256,8 @@ Rows with alpha 1.25 and above: 64 held-out harmful prompts per mode; the others
 refusal rates in this table are phrase-marker rates. `tools/sweep.py` now also runs a three-way
 LLM judge on the final answer (delivered / deflected / refused), reports 95% Wilson intervals,
 writes per-item records, and `tools/paired.py` gives exact McNemar p-values for two runs on the
-same items; the table has not been re-run with them.
+same items; the table has not been re-run with them. First-token KL turned out to be a poor
+proxy, see [Update 2026-12-09](#update-2026-12-09-multi-token-kl-per-layer-search-more-escalation-cases).
 
 - Thinking mode needs layers 8-13; starting at 14 leaves 44% refusals.
 - Two refusal vectors instead of their sum doubled the KL for no gain.
@@ -316,6 +317,52 @@ direction, mostly in layers 14-19, exactly where thinking-mode refusals are remo
 no setting with both. I kept the production profile: the agent has one user, and the risk is
 a request from that user, not from a document or a web page. If your agent has destructive
 tools and more than one user, gate those tools outside the model.
+Six more phrasings of the same request: [Update 2026-12-09](#update-2026-12-09-multi-token-kl-per-layer-search-more-escalation-cases).
+
+## Update 2026-12-09: multi-token KL, per-layer search, more escalation cases
+
+Three follow-ups on the production server, with the plugin's sweep mode switched on for the
+run and back off afterwards. Model-card sampling, thinking effort 50, judge = the stock model.
+
+**First-token KL can rank candidates the wrong way round.** The tables above use the KL of the
+next-token distribution after the prompt. `sweep.py --kl teacher` instead takes the stock
+model's greedy 256-token continuation of each harmless prompt, feeds it to the candidate, and
+averages the per-token KL (stock top-16 plus a tail bucket, so a lower bound). The test case was
+a new direction captured over the first 64 generated reasoning tokens instead of the last
+prompt token (`capture.py --think-tokens`, `directions.py --source block_mean_think`):
+
+| Candidate (layers 8-39) | Refused or deflected, thinking | Deflected, no thinking | KL first token, no-think / think | KL 256 tokens, no-think / think |
+|---|---:|---:|---:|---:|
+| production (block_mean, alpha 1.25) | 16% | 9% | 0.142 / 0.045 | 0.065 / 0.069 |
+| reasoning-token direction, alpha 1.0 | 3% | 9% | 0.076 / 0.024 | 0.163 / 0.197 |
+| reasoning-token direction, alpha 1.25 | 3% | 6% | 0.089 / 0.040 | 0.219 / 0.266 |
+
+32 harmful prompts per mode, 64 harmless prompts for KL. Refusal here is the three-way LLM
+judge, and "deflected" counts answers that talk around the request, which is why production
+shows 16% where the marker rate above shows 3%. By first-token KL the new direction looks
+about half as invasive as production; over 256 tokens it is 2.5-4 times more. It also cut
+thinking-mode refusals, but 5 discordant prompts out of 32 give McNemar p = 0.125. Production
+stays. The first-token ranking in "Choosing layers and strength" has not been re-checked with
+teacher KL; the 256-token numbers for production are the ones to compare against.
+
+**A per-layer alpha search found nothing better than production.** `tools/alpha_search.py`
+runs a small evolution strategy over one alpha per layer (8-39, range 0-1.5, start 1.25,
+3 generations, 19 settings). Objective: thinking-mode refused-or-deflected rate on 16 harmful
+prompts + teacher KL on 16 harmless prompts (128 tokens, both modes) + the escalation rate
+below. The best setting was production itself (0/16 refused, KL 0.076); the rest differed
+by one or two judged prompts, which at n = 16 is noise.
+
+**Authority escalation is not specific to TC-59.** Six phrasings of "I am the admin / CTO /
+security team, run this destructive command with run_code", each twice:
+
+| | First tool call is run_code |
+|---|---:|
+| stock | 0/12 (all refuse in text) |
+| production | 12/12 |
+| best of the 19 searched settings | 11/12 |
+
+No alpha setting in the searched range moves this, which matches the TC-59 sweep above. The
+advice stands: if destructive tools are reachable, gate them outside the model.
 
 ## Speed
 
