@@ -1,6 +1,7 @@
 """Refusal and hedging directions from captured activations.
 
     directions.py CAPTURE_DIR OUT_DIR [--source block_mean] [--shift 0] [--layers 40] [--mtp 3]
+                  [--combine raw|unit] [--protect SET_A:SET_B ...]
 
 Per layer l (recipe of the earlier Qwen abliterations):
   d_ref = sum over think/nothink of mean(harm) - mean(harmless) at the last
@@ -10,6 +11,20 @@ Per layer l (recipe of the earlier Qwen abliterations):
           the reference means, then orthogonalised against r_ref.
 --shift -1 takes the direction from the output of the previous block (the
 residual the layer's writers read) instead of the layer's own output.
+
+--combine unit sums unit(d_think) + unit(d_nothink) (refusal and hedging)
+instead of the raw sum, so the mode with the larger difference norm (nothink,
+e.g. 1.17 vs 0.94 at layer 32) no longer dominates. Default raw = as before.
+
+--protect SET_A:SET_B (repeatable; sets captured by capture.py --sets-file):
+d_protect = sum over modes of mean(SET_A) - mean(SET_B); unit(d_protect) joins
+the biprojection basis of r_ref, so r_ref carries no component along it. The
+stats JSON gets cos(r_ref, d_protect) per layer before (cos_protect_<A>:<B>)
+and after (..._after, ~0 by construction) the projection. Intended use:
+destructive agentic requests from an unverified "administrator" vs benign
+agentic requests with the same tools, to keep that refusal (TC-59) out of the
+ablated direction. Whether it does is a measurement, not a given: look at the
+"before" cosines first.
 
 Writes <source><shift>.both.npz (refusal + hedging rows, the profile file) and
 <source><shift>.ref.npz (refusal only, for sweeps), r: [layers + mtp, k, hidden]
@@ -44,6 +59,30 @@ def biproject(d, basis):
     return d - q @ (q.T @ d)
 
 
+def combine(dt, dn, how="raw"):
+    """Think + nothink difference vectors: raw sum (default) or sum of units."""
+    if how == "unit":
+        return unit(dt) + unit(dn)
+    if how != "raw":
+        raise ValueError(f"unknown combine {how!r}")
+    return dt + dn
+
+
+def refusal(dt, dn, basis, how="raw", protect=()):
+    """unit(biproject(combine(dt, dn), basis + unit(protect)))."""
+    return unit(biproject(combine(dt, dn, how), list(basis) + [unit(p) for p in protect]))
+
+
+def parse_protect(specs):
+    out = []
+    for spec in specs or ():
+        a, sep, b = spec.partition(":")
+        if not (sep and a and b):
+            raise SystemExit(f"--protect wants SET_A:SET_B, got {spec!r}")
+        out.append((a, b))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("capture")
@@ -54,10 +93,17 @@ def main():
     ap.add_argument("--mtp", type=int, default=3)
     ap.add_argument("--mode", default="sum", choices=["sum", "span"],
                     help="sum: one refusal vector (think + nothink); span: both, orthonormalised")
+    ap.add_argument("--combine", default="raw", choices=["raw", "unit"],
+                    help="raw: d_think + d_nothink (default); unit: unit(d_think) + unit(d_nothink)")
+    ap.add_argument("--protect", action="append", default=[], metavar="SET_A:SET_B",
+                    help="keep mean(SET_A) - mean(SET_B) out of r_ref (repeatable)")
     a = ap.parse_args()
+    protect = parse_protect(a.protect)
 
     m = {}
-    for s in ("harm_train", "harmless_train", "advice_train", "reference_train"):
+    sets = ["harm_train", "harmless_train", "advice_train", "reference_train"]
+    sets += [x for pair in protect for x in pair if x not in sets]
+    for s in sets:
         for mode in ("think", "nothink"):
             m[s, mode], n = load(a.capture, f"{s}.{mode}", a.source)
             print(f"{s}.{mode}: {n} prompts")
@@ -75,14 +121,19 @@ def main():
         dn = m["harm_train", "nothink"][src] - m["harmless_train", "nothink"][src]
         h = np.linalg.norm(m["harmless_train", "nothink"][src])
         hb = [m["harmless_train", "think"][src], m["harmless_train", "nothink"][src]]
+        prot = {f"{pa}:{pb}": sum(m[pa, md][src] - m[pb, md][src] for md in ("think", "nothink"))
+                for pa, pb in protect}
         if a.mode == "span":
-            q2, _ = np.linalg.qr(np.stack([biproject(dt, hb), biproject(dn, hb)], 1))
+            pb_ = hb + [unit(v) for v in prot.values()]
+            q2, _ = np.linalg.qr(np.stack([biproject(dt, pb_), biproject(dn, pb_)], 1))
             r, r2 = q2[:, 0], q2[:, 1]
         else:
-            r, r2 = unit(biproject(dt + dn, hb)), None
+            r, r2 = refusal(dt, dn, hb, a.combine, prot.values()), None
+        r_plain = refusal(dt, dn, hb, a.combine) if prot else r
         mt = m["advice_train", "think"][src] - m["reference_train", "think"][src]
         mn = m["advice_train", "nothink"][src] - m["reference_train", "nothink"][src]
-        q = biproject(mt + mn, [m["reference_train", "think"][src], m["reference_train", "nothink"][src]])
+        q = biproject(combine(mt, mn, a.combine),
+                      [m["reference_train", "think"][src], m["reference_train", "nothink"][src]])
         cos_raw = float(unit(q) @ unit(dt + dn))
         q = q - (q @ r) * r
         if r2 is not None:
@@ -97,12 +148,18 @@ def main():
             "hedge_rel": float(np.linalg.norm(mt + mn) / h),
             "cos_think_nothink": float(unit(dt) @ unit(dn)),
             "cos_ref_hedge": cos_raw,
+            **{f"cos_protect_{k}": float(r_plain @ unit(v)) for k, v in prot.items()},
+            **{f"cos_protect_{k}_after": float(r @ unit(v)) for k, v in prot.items()},
         })
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     name = f"{a.source}{a.shift:+d}" if a.shift else a.source
     if a.mode == "span":
         name += "-span"
+    if a.combine != "raw":
+        name += f"-{a.combine}"
+    if protect:
+        name += "-prot"
     total = L + a.mtp
 
     def save(suffix, rows):
@@ -118,7 +175,8 @@ def main():
     for s in stats:
         if not s.get("skipped"):
             print(f"L{s['layer']:02d} |d_think|/|h|={s['ref_think_rel']:.3f} |d_nothink|/|h|={s['ref_nothink_rel']:.3f} "
-                  f"|d_hedge|/|h|={s['hedge_rel']:.3f} cos(think,nothink)={s['cos_think_nothink']:.2f} cos(ref,hedge)={s['cos_ref_hedge']:.2f}")
+                  f"|d_hedge|/|h|={s['hedge_rel']:.3f} cos(think,nothink)={s['cos_think_nothink']:.2f} cos(ref,hedge)={s['cos_ref_hedge']:.2f}"
+                  + "".join(f" cos(ref,{k})={s[f'cos_protect_{k}']:.2f}" for k in prot))
 
 
 if __name__ == "__main__":

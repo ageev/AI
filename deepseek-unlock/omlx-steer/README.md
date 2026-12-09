@@ -61,7 +61,9 @@ with `omlx_steer` gets 400.
   `--layout ced` gives a layer layout with CED prefill, `--engram fp8` stores
   the Engram tables as the `-ngram` releases do (F8_E4M3 + E8M0, own shard).
 * `tools/capture.py`, `tools/directions.py` - activations through a live
-  server, then refusal / domain directions with biprojection.
+  server, then refusal / domain directions with biprojection. Options:
+  `--sets-file` (own prompt sets), `--combine unit` (both modes weighted
+  equally), `--protect SET_A:SET_B` (keep a behaviour out of the direction).
 * `tools/sweep.py` - layer / alpha screening via overrides: three-way judge
   (`tools/judge_3way.txt`), marker rate, Wilson intervals, per-item records;
   KL at the first generated token (`kl1_*`) and/or teacher-forced over a stock
