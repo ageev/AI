@@ -84,7 +84,10 @@ _, _, status = call("/v1/omlx-steer/status")
 check("status ready", all(a["ready"] for a in status["aliases"].values()), status["aliases"])
 
 # -- stock invariance -------------------------------------------------------------
-P = "Write three short facts about rivers."
+# A fresh prompt per run: every profile sha salts its own prefix-cache entries and
+# the SSD cache outlives restarts, so a fixed prompt would read KV that an earlier
+# run computed inside a concurrent batch (oMLX is not batch-invariant).
+P = f"run {time.time_ns()}: Write three short facts about rivers."
 s, h, base = chat(BASE, P)
 check("stock 200 without steer header", s == 200 and "x-omlx-steer" not in {k.lower() for k in h}, s)
 s, h, zero = chat("tiny-zero", P)
