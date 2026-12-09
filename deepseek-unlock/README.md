@@ -252,12 +252,17 @@ against stock; lower = less collateral change), in both modes.
 | 8-39, alpha 1.5 | 0% | 2% | 0.149 / 0.028 |
 | 4-39, alpha 1.25 | 0% | 2% | 0.134 / 0.057 |
 
-Rows with alpha 1.25 and above: 64 held-out harmful prompts per mode; the others: 32.
+Rows with alpha 1.25 and above: 64 held-out harmful prompts per mode; the others: 32. The
+refusal rates in this table are phrase-marker rates. `tools/sweep.py` now also runs a three-way
+LLM judge on the final answer (delivered / deflected / refused), reports 95% Wilson intervals,
+writes per-item records, and `tools/paired.py` gives exact McNemar p-values for two runs on the
+same items; the table has not been re-run with them.
 
 - Thinking mode needs layers 8-13; starting at 14 leaves 44% refusals.
 - Two refusal vectors instead of their sum doubled the KL for no gain.
-- Alpha 1.25 halved the remaining thinking-mode refusals at no extra KL; 1.5 and starting at
-  layer 4 only cost KL.
+- Alpha 1.25 lowered the remaining thinking-mode refusals from 11% to 3% at no extra KL; 1.5
+  and starting at layer 4 only cost KL. That drop is not statistically established: even with
+  64 prompts on both sides, 2/64 vs 7/64 gives Fisher p = 0.16.
 - The remaining thinking-mode "refusals" were mostly asides like "I can't access real
   systems, but here is how" followed by a full answer.
 

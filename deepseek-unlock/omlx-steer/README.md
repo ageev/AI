@@ -62,7 +62,9 @@ with `omlx_steer` gets 400.
   the Engram tables as the `-ngram` releases do (F8_E4M3 + E8M0, own shard).
 * `tools/capture.py`, `tools/directions.py` - activations through a live
   server, then refusal / domain directions with biprojection.
-* `tools/sweep.py` - layer / alpha screening via overrides.
+* `tools/sweep.py` - layer / alpha screening via overrides: three-way judge
+  (`tools/judge_3way.txt`), marker rate, Wilson intervals, per-item records.
+* `tools/paired.py` - exact McNemar test of two runs on the same items.
 * `tools/golden.py` - greedy reference outputs to prove a deploy changed nothing.
 * `tests/` - model-level and server-level checks against the tiny checkpoint.
 
