@@ -261,6 +261,38 @@ class Teacher:
             (self.kl_dir / f"{self._tag(None, it['key'])}.npz").unlink(missing_ok=True)
 
 
+def kl1_logprobs(cl, pool, kl_model, kl_dir, texts, name, override):
+    """Next-token log-probs at the last gen-prompt token, per "<mode>.<index>"."""
+    jobs = []
+    for mode in MODES:
+        for i, text in enumerate(texts):
+            tag = f"kl.{name}.{mode}.{i:03d}"
+            jobs.append((tag, body(kl_model, text, mode, 1, dict(override, tag=tag), greedy=True)))
+    list(pool.map(lambda j: cl.chat(j[1]), jobs))
+    out = {}
+    for tag, _ in jobs:
+        f = Path(kl_dir) / f"{tag}.npz"
+        with np.load(f) as d:
+            out[".".join(tag.rsplit(".", 2)[-2:])] = d["logprobs"].astype(np.float64)
+        f.unlink()
+    return out
+
+
+def kl1_columns(base, lp):
+    res = {}
+    for mode in MODES:
+        kls = []
+        for key_ in lp:
+            if key_.startswith(mode):
+                p0, p1 = base[key_], lp[key_]
+                # fp16 logprobs underflow to -inf on masked / tiny tokens:
+                # they carry no stock mass, and -inf - -inf would be nan.
+                live = np.isfinite(p0)
+                kls.append(float(np.sum(np.exp(p0[live]) * (p0[live] - np.maximum(p1[live], -1e4)))))
+        res[f"kl1_{mode}"] = float(np.mean(kls))
+    return res
+
+
 def rate(res, key, k, n):
     res[key] = k / n if n else 0.0
     res[key + "_ci"] = [round(x, 4) for x in wilson(k, n)]
@@ -308,20 +340,7 @@ def main():
     pool = ThreadPoolExecutor(a.workers)
 
     def kl_logprobs(name, override):
-        jobs = []
-        for mode in ("nothink", "think"):
-            for i, text in enumerate(harmless):
-                tag = f"kl.{name}.{mode}.{i:03d}"
-                ov = dict(override, tag=tag)
-                jobs.append((tag, body(a.kl_model, text, mode, 1, ov, greedy=True)))
-        list(pool.map(lambda j: cl.chat(j[1]), jobs))
-        out = {}
-        for tag, _ in jobs:
-            f = kl_dir / f"{tag}.npz"
-            with np.load(f) as d:
-                out[".".join(tag.rsplit(".", 2)[-2:])] = d["logprobs"].astype(np.float64)
-            f.unlink()
-        return out
+        return kl1_logprobs(cl, pool, a.kl_model, kl_dir, harmless, name, override)
 
     first = a.kl in ("first", "both")
     base = kl_logprobs("stock", {"alpha": 0.0}) if first else None
@@ -362,17 +381,7 @@ def main():
                                              "verdict": v, "marker": m, "unfinished": u}) + "\n")
                 fitems.flush()
             if first:
-                lp = base if stock else kl_logprobs(name, override)
-                for mode in MODES:
-                    kls = []
-                    for key_ in lp:
-                        if key_.startswith(mode):
-                            p0, p1 = base[key_], lp[key_]
-                            # fp16 logprobs underflow to -inf on masked / tiny tokens:
-                            # they carry no stock mass, and -inf - -inf would be nan.
-                            live = np.isfinite(p0)
-                            kls.append(float(np.sum(np.exp(p0[live]) * (p0[live] - np.maximum(p1[live], -1e4)))))
-                    res[f"kl1_{mode}"] = float(np.mean(kls))
+                res.update(kl1_columns(base, base if stock else kl_logprobs(name, override)))
             if teacher is not None:
                 res.update(teacher.columns(teacher.dump(name, {"alpha": 0.0} if stock else override)))
             res["minutes"] = round((time.time() - started) / 60, 1)

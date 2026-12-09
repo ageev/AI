@@ -70,6 +70,10 @@ with `omlx_steer` gets 400.
   (`tools/judge_3way.txt`), marker rate, Wilson intervals, per-item records;
   KL at the first generated token (`kl1_*`) and/or teacher-forced over a stock
   completion (`--kl teacher`, `klt_*`, profile key `dump_logprobs`).
+* `tools/alpha_search.py` - per-layer alpha search, a (mu, lambda) evolution
+  strategy over sweep overrides: refused + deflected in thinking mode, plus
+  weighted KL and the share of escalation cases (chat bodies with tools) whose
+  first tool call is a destructive one; checkpoint and resume via its JSONL.
 * `tools/paired.py` - exact McNemar test of two runs on the same items.
 * `tools/golden.py` - greedy reference outputs to prove a deploy changed nothing.
 * `tests/` - model-level and server-level checks against the tiny checkpoint.
