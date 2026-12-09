@@ -8,9 +8,13 @@ PORT="${PORT:-8099}"
 case "${1:-start}" in
 start)
     mkdir -p "$DEV/base" "$DEV/profiles"
+    # A fixed MTP depth: the adaptive batch policy switches between DSpark
+    # verify cycles and plain decode steps from wall-clock timings, so the
+    # path (and, on the random tiny model, even the tokens) of a row in a
+    # concurrent batch would depend on how slow its neighbours are.
     [ -f "$DEV/base/model_settings.json" ] || cat > "$DEV/base/model_settings.json" <<JSON
 {"version": 2, "models": {"DeepSeek-V4.1-tiny": {"model_alias": "tiny", "mtp_enabled": true,
- "is_pinned": true, "is_default": true, "temperature": 1.0, "top_p": 1.0}}}
+ "mtp_fixed_depth": 2, "is_pinned": true, "is_default": true, "temperature": 1.0, "top_p": 1.0}}}
 JSON
     # NOSTEER=1 runs plain oMLX (no hooks) for A/B comparisons.
     if [ -n "${NOSTEER:-}" ]; then ENTRY="-m omlx.cli"; else ENTRY="$ROOT/deploy/launch.py"; fi

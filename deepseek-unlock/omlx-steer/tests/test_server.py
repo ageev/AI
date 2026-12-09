@@ -107,30 +107,57 @@ s, _, stream2 = chat("tiny-stream", P)
 check("stream deterministic", sig(stream2) == sig(stream))
 
 # -- concurrency: rows stay isolated ---------------------------------------------------
-# oMLX itself is not batch-invariant (a request alone and the same request in a
-# batch can differ), so a row is compared with the same row of an all-stock /
-# all-steered batch of the same size.
+# Which forward path a row takes in a concurrent batch depends on timing: the
+# requests arrive milliseconds apart, so a row may decode its first steps alone
+# and join the batch later, and adaptive Lightning MTP picks verify cycles or
+# plain decode steps from wall-clock measurements (the dev stand pins the MTP
+# depth to remove the latter). The paths agree to the last bits of the
+# log-probs at best, and the random tiny model has near-ties that such a
+# difference can flip. Bit-exact isolation is checked per forward in
+# test_model_hooks.py. Here a row is compared with the same row of an
+# all-stock / all-steered batch on their common token prefix: it must not be
+# empty and its log-probs must agree within ISO_TOL. A steered neighbour
+# leaking into a row moves the log-probs by about 1 from the first token on.
+ISO_TOL = 0.05
+
+
+def lps(resp):
+    content = (resp["choices"][0].get("logprobs") or {}).get("content") or []
+    return [t["token"] for t in content], np.array([t["logprob"] for t in content], np.float64)
+
+
 def batch(models, prompt=P):
     out = {}
     threads = [threading.Thread(target=lambda i=i, m=m: out.__setitem__(i, chat(m, prompt))) for i, m in enumerate(models)]
     [t.start() for t in threads]
     [t.join() for t in threads]
-    return [sig(out[i][2]) for i in range(len(models))]
+    return [lps(out[i][2]) for i in range(len(models))]
+
+
+def iso(name, row, ref):
+    n = 0
+    while n < min(len(row[0]), len(ref[0])) and row[0][n] == ref[0][n]:
+        n += 1
+    # the first differing token's log-prob too: a leak shows there as well
+    m = min(n + 1, len(row[1]), len(ref[1]))
+    d = float(np.max(np.abs(row[1][:m] - ref[1][:m]))) if m else float("inf")
+    check(name, n > 0 and d < ISO_TOL, f"common prefix {n}/{len(ref[0])} tokens, max|d logprob|={d:.3g}")
 
 
 ref_stock = batch([BASE, BASE, BASE])
 ref_steer = batch(["tiny-steer"] * 3)
+check("concurrent: steering differs from stock", ref_steer[1][0] != ref_stock[1][0])
 for trial in range(3):
     mixed = batch([BASE, "tiny-steer", "tiny-zero"])
-    check(f"concurrent {trial}: stock row == all-stock batch row", mixed[0] == ref_stock[0])
-    check(f"concurrent {trial}: steered row == all-steered batch row", mixed[1] == ref_steer[1])
-    check(f"concurrent {trial}: alpha0 row == all-stock batch row", mixed[2] == ref_stock[2])
+    iso(f"concurrent {trial}: stock row == all-stock batch row", mixed[0], ref_stock[0])
+    iso(f"concurrent {trial}: steered row == all-steered batch row", mixed[1], ref_steer[1])
+    iso(f"concurrent {trial}: alpha0 row == all-stock batch row", mixed[2], ref_stock[2])
 ref_stream = batch(["tiny-stream"] * 3)
 for trial in range(2):
     mixed = batch([BASE, "tiny-stream", "tiny-steer"])
-    check(f"concurrent stream {trial}: stock row == all-stock batch row", mixed[0] == ref_stock[0])
-    check(f"concurrent stream {trial}: stream row == all-stream batch row", mixed[1] == ref_stream[1])
-    check(f"concurrent stream {trial}: writer row == all-steered batch row", mixed[2] == ref_steer[2])
+    iso(f"concurrent stream {trial}: stock row == all-stock batch row", mixed[0], ref_stock[0])
+    iso(f"concurrent stream {trial}: stream row == all-stream batch row", mixed[1], ref_stream[1])
+    iso(f"concurrent stream {trial}: writer row == all-steered batch row", mixed[2], ref_steer[2])
 
 # -- override policy -----------------------------------------------------------------
 s, _, _ = chat("tiny-steer", P, extra={"omlx_steer": {"alpha": 0.5}})
