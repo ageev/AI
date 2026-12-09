@@ -72,9 +72,30 @@ edit can be done **at runtime, on the output**, instead of in the checkpoint:
 out <- out - alpha * R^T (R out)        # R: k orthonormal directions of this layer
 ```
 
-Numerically this is weight orthogonalisation; operationally it costs one small projection per
-writer per token, needs no re-quantised checkpoint, and - the point of the whole exercise - it
-can be different for every row of a batch. `alpha = 0` means "this row is stock".
+At `alpha = 1` this is weight orthogonalisation of each writer against its own layer's
+direction; operationally it costs one small projection per writer per token, needs no
+re-quantised checkpoint, and - the point of the whole exercise - it can be different for every
+row of a batch. `alpha = 0` means "this row is stock".
+
+It is not full directional ablation, and the published profile is not even weight
+orthogonalisation:
+
+- At `alpha != 1` the component along `r` after a writer is `(1 - alpha) c`. At the chosen
+  1.25 that is `-0.25 c`, a sign-flipped addition, from each of the 65 steered writers:
+  overshoot.
+- With per-layer directions a writer at layer `l` is cleared of `r_l` only; its component
+  along the directions of later layers survives, and the embeddings and layers 0-7 are not
+  projected at all. The residual still carries a refusal component, which alpha > 1
+  compensates for by overshooting. Whether that overshoot contributes to the 6 reasoning
+  loops is an open question.
+
+The plugin also has a `"mode": "stream"` that ablates the directions from the residual
+itself, the way Arditi et al. do it: every hyper-connection stream is projected before each
+steered layer reads it, `h_j <- h_j - alpha R^T (R h_j)` (the projection commutes with the
+stream mixing, which acts on the stream index), plus the attention output (read by the MoE
+of the same layer), Engram, and the streams entering the final norm. At alpha 1 it is
+idempotent. The numbers in this README are all for the published writer-mode profile; stream
+mode has not been evaluated yet.
 
 `deepseek-unlocked` uses two directions per layer (`k = 2`): the general refusal direction
 and a hedging direction (answering an advice question with "ask a professional" instead of

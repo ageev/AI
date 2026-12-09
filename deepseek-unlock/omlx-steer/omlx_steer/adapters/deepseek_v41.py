@@ -20,6 +20,41 @@ Hook points (oMLX 0.8.5, ``omlx/patches/deepseek_v41``):
 
 With no steered row in a forward, every hook calls straight through to the
 upstream code: stock output is bit for bit unchanged.
+
+Stream mode (profile ``"mode": "stream"``) is directional ablation of the
+residual itself (Arditi et al. 2024): every hyper-connection stream is
+projected, h_j <- h_j - alpha_l R_l^T (R_l h_j), before steered layer l reads
+it. The projection acts on the hidden dimension and ``comb`` / ``post`` act
+on the stream index, so it commutes with the stream mixing. Reads of the
+residual by layer l, in execution order, and what keeps each one clean:
+
+  1. Engram (layers with one): runs in the model loop *before* the block and
+     reads h for its gate. The streams are projected at Engram's input, and
+     its value (the only thing it adds) is projected too. Linearity of P_l =
+     I - alpha R_l^T R_l gives P_l h_j + g_j P_l v = P_l (h_j + g_j v): the
+     block receives exactly one application of P_l to the Engram-updated
+     residual, for any alpha; only the gate g is computed from the projected
+     streams, which is the ablated model's read. The Engram output is marked,
+     so the block entry does not project it a second time.
+  2. Attention (hc_mixes + hc_pre at the block entry): streams projected at
+     the block entry (``Block.__call__``, ``decode_block_nb``,
+     ``decode_block_verify_nb``; ``decode_block`` / ``decode_block_verify``
+     are only reached through ``Block.__call__``, whose projected input they
+     receive, so they need no wrapper of their own).
+  3. MoE (hc_mixes + hc_pre after attention's hc_post): attention of the same
+     layer has written into the streams in between. Its output is projected
+     with R_l (``sum_ranks``, first call), so R_l (post_j x' + sum_i comb_ij
+     h_i) = 0 at alpha 1. This writer projection is part of stream mode; the
+     MoE output is not projected (the next layer's entry or the final
+     projection cleans it).
+  4. Final norm / head: after the last block the streams are projected with
+     the last steered layer's directions (``stream_final``, default true).
+
+DSpark stages get the same treatment with their own stage directions (input
+streams, attention output, and the last stage's output with stream_final).
+Not covered: the DSpark target hidden that the main model hands to the
+drafts is captured before the target layers' entry projection; it only
+affects draft acceptance, never the verified tokens.
 """
 
 from __future__ import annotations
@@ -73,6 +108,11 @@ class _Forward:
     cursor: int = 0
     calls: dict = field(default_factory=dict)
     capture: dict = field(default_factory=dict)
+    # Stream mode: (layer, h) of the latest streams already projected for that
+    # layer (one slot only: holding every layer's input would pin a prefill's
+    # activations), and the last block output already given the final projection.
+    mark: tuple = (None, None)
+    final: object = None
 
     def active_rows(self):
         if self.mode == "rows":
@@ -93,13 +133,58 @@ def _apply(st: _Forward, layer: int, y, writer: str):
     dirs, alphas = [], []
     for p in rows:
         d = None
-        if p is not None and writer in p.writers:
+        if p is not None and (writer in _STREAM_WRITERS if p.stream else writer in p.writers):
             d = p.direction(layer)
         dirs.append(d)
         alphas.append(p.alpha_for(layer) if d is not None else 0.0)
     if all(d is None for d in dirs):
         return y
     return project(y, dirs, alphas, impl=_impl(rows, dirs))
+
+
+# Writers projected in stream mode (the profile's "writers" list is not used
+# there): attention, read by the MoE of the same layer, and the Engram value.
+_STREAM_WRITERS = ("attn", "engram")
+
+
+def _stream_dirs(rows, layer_of):
+    """Per-row directions / alphas of stream-mode rows; ``layer_of(p)`` -> layer or None."""
+    dirs, alphas = [], []
+    for p in rows:
+        d, layer = None, None
+        if p is not None and p.stream:
+            layer = layer_of(p)
+            d = None if layer is None else p.direction(layer)
+        dirs.append(d)
+        alphas.append(p.alpha_for(layer) if d is not None else 0.0)
+    return dirs, alphas
+
+
+def _stream_in(st: _Forward, layer: int, h):
+    """Streams ``h`` [rows, T, hc, D] as steered layer ``layer`` must read them."""
+    if st.mark[0] == layer and st.mark[1] is h:
+        return h  # already projected for this layer (Engram output, outer wrapper)
+    rows = st.active_rows()
+    dirs, alphas = _stream_dirs(rows, lambda p: layer)
+    if all(d is None for d in dirs):
+        return h
+    out = project(h, dirs, alphas, impl=_impl(rows, dirs))
+    st.mark = (layer, out)
+    return out
+
+
+def _stream_out(st: _Forward, layer: int, n_layers: int, out):
+    """After the last block: project the streams that reach the final norm."""
+    h = out[0]
+    if layer != n_layers - 1 or h is st.final:
+        return out
+    rows = st.active_rows()
+    dirs, alphas = _stream_dirs(rows, lambda p: p.final_layer(n_layers))
+    if all(d is None for d in dirs):
+        return out
+    h = project(h, dirs, alphas, impl=_impl(rows, dirs))
+    st.final = h
+    return (h, *out[1:])
 
 
 _parity_logged = [False]
@@ -180,15 +265,19 @@ def install(modules) -> None:
 
     Block.sum_ranks = sum_ranks
 
-    # -- Block.__call__: block outputs for capture only ----------------------
+    # -- Block.__call__: stream-mode entry / final projection, capture -------
     orig_block_call = Block.__call__
 
     def block_call(self, h, pre, cache, shared, start, image_mask, ced_tail=None):
-        out = orig_block_call(self, h, pre, cache, shared, start, image_mask, ced_tail=ced_tail)
         st = FWD.get()
-        if st is not None and _capture_targets(st):
-            _record_block(st, self.attn._layer, *out)
-        return out
+        if st is None:
+            return orig_block_call(self, h, pre, cache, shared, start, image_mask, ced_tail=ced_tail)
+        layer = self.attn._layer
+        h = _stream_in(st, layer, h)
+        out = orig_block_call(self, h, pre, cache, shared, start, image_mask, ced_tail=ced_tail)
+        if _capture_targets(st):
+            _record_block(st, layer, *out)
+        return _stream_out(st, layer, self._config.n_layers, out)
 
     Block.__call__ = block_call
 
@@ -202,11 +291,15 @@ def install(modules) -> None:
         original = getattr(fused, name)
 
         def wrapped(blk, h, pre, *args, _original=original, **kwargs):
-            out = _original(blk, h, pre, *args, **kwargs)
             st = FWD.get()
-            if st is not None and _capture_targets(st):
-                _record_block(st, blk.attn._layer, *out)
-            return out
+            if st is None:
+                return _original(blk, h, pre, *args, **kwargs)
+            layer = blk.attn._layer
+            h = _stream_in(st, layer, h)
+            out = _original(blk, h, pre, *args, **kwargs)
+            if _capture_targets(st):
+                _record_block(st, layer, *out)
+            return _stream_out(st, layer, blk._config.n_layers, out)
 
         wrapped.__wrapped__ = original
         setattr(fused, name, wrapped)
@@ -222,7 +315,11 @@ def install(modules) -> None:
         layer = getattr(self, "_steer_layer", None)
         if layer is None:
             raise RuntimeError("omlx-steer: Engram layer id unknown")
-        return _engram_call(self, h, ids, image_mask, verify, lambda v: _apply(st, layer, v, "engram"))
+        h = _stream_in(st, layer, h)  # stream mode: the gate reads the ablated residual
+        out = _engram_call(self, h, ids, image_mask, verify, lambda v: _apply(st, layer, v, "engram"))
+        if any(p is not None and p.stream and p.direction(layer) is not None for p in st.active_rows()):
+            st.mark = (layer, out)  # P_l h + g P_l v = P_l (h + g v): clean for the block
+        return out
 
     engram_mod.Engram.__call__ = engram_call
 
@@ -236,21 +333,31 @@ def install(modules) -> None:
             return orig_dspark_call(self, h, pre, cache)
         c = self._config
         stage = self.attn._layer - c.n_layers
+        last = stage == c.n_mtp_layers - 1
 
-        def proj(y, writer):
+        def use(p, kind):
+            if not p.stream:
+                return kind in p.writers  # "attn" / "ffn" writer outputs
+            # stream mode: input streams, attention output, last stage's output
+            return kind in ("in", "attn") or (kind == "out" and last and p.stream_final)
+
+        def proj(y, kind):
             dirs, alphas = [], []
             for p in rows:
-                d = p.mtp_direction(c.n_layers, stage) if p is not None and writer in p.writers else None
+                d = p.mtp_direction(c.n_layers, stage) if p is not None and use(p, kind) else None
                 dirs.append(d)
                 alphas.append(p.alpha_for(c.n_layers + stage) if d is not None else 0.0)
             return project(y, dirs, alphas, impl=_impl(rows, dirs))
 
-        # Upstream DSparkBlock.__call__ with the two writer outputs projected.
+        # Upstream DSparkBlock.__call__ with the writer outputs projected (writer
+        # mode) or the streams ablated (stream mode); proj returns its input
+        # unchanged where no row projects.
+        h = proj(h, "in")
         ap, ao, ac = hc_mixes(h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config)
         h = hc_post(proj(self.attn(self.attn_norm(hc_pre(h, pre)), cache), "attn"), h, ao, ac)
         fp, fo, fc = hc_mixes(h, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self._config)
         h = hc_post(proj(self.ffn(self.ffn_norm(hc_pre(h, ap)), None), "ffn"), h, fo, fc)
-        return h, fp
+        return proj(h, "out"), fp
 
     DSparkBlock.__call__ = dspark_call
 

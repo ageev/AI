@@ -5,9 +5,12 @@ several behaviour variants of one loaded model, chosen per request through the
 `model` field, from a single copy of the weights.
 
 A profile projects per-layer directions out of every residual writer at
-runtime (directional ablation, Arditi et al. 2024). It is exactly equivalent
-to orthogonalising the writer weights, but needs no re-quantised checkpoint,
-no reload, and can differ between rows of the same continuous batch.
+runtime. At alpha 1 that equals orthogonalising each writer's weights against
+its own layer's direction, but needs no re-quantised checkpoint, no reload,
+and can differ between rows of the same continuous batch. `"mode": "stream"`
+instead ablates the directions from the residual streams before every steered
+layer reads them (directional ablation, Arditi et al. 2024); see
+[docs/DESIGN.md](docs/DESIGN.md).
 
 Status: works with oMLX 0.8.5 (ported from 0.8.5.dev1 on 2026-12-06) and the DeepSeek-V4.1 model family
 (hyper-connections, Engram, DSpark MTP). Other architectures need an adapter.

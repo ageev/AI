@@ -26,6 +26,11 @@ logger = logging.getLogger("omlx_steer")
 
 WRITERS = ("attn", "ffn", "engram")
 MTP_MODES = ("last", "own", "none")
+# "writer": project the outputs of the listed writers (default, the published
+# behaviour). "stream": ablate the directions from the residual streams before
+# every steered layer reads them (see adapters/deepseek_v41.py).
+MODES = ("writer", "stream")
+_warned_overshoot: set = set()
 
 
 class ProfileError(ValueError):
@@ -45,6 +50,8 @@ class EffectiveProfile:
     capture: dict[str, Any] | None
     dump_last_logprobs: bool
     impl: str
+    mode: str = "writer"
+    stream_final: bool = False  # stream mode: also project the streams after the last block
     dirs: Any = field(repr=False, compare=False, default=None)  # np.ndarray [L, k, D]
     _mx: dict = field(repr=False, compare=False, default_factory=dict)
 
@@ -86,6 +93,19 @@ class EffectiveProfile:
     def alpha_for(self, layer: int) -> float:
         return self.alpha.get(layer, self.alpha.get(-1, 1.0))
 
+    @property
+    def stream(self) -> bool:
+        return self.mode == "stream"
+
+    def final_layer(self, n_layers: int):
+        """Stream mode: the layer whose directions clean the streams after the
+        last block (the last steered backbone layer; ids >= n_layers are the
+        DSpark rows of the directions file), or None."""
+        if not (self.stream and self.stream_final and self.projects):
+            return None
+        backbone = [layer for layer in self.layers if layer < n_layers]
+        return max(backbone) if backbone else None
+
 
 def _parse_layers(spec, n_total: int) -> frozenset[int]:
     if spec in (None, "all"):
@@ -114,7 +134,8 @@ def _parse_alpha(spec) -> dict[int, float]:
 class ProfileStore:
     """Profile files under ``root``; thread-safe, reloaded on mtime change."""
 
-    OVERRIDE_KEYS = ("layers", "alpha", "writers", "mtp", "directions", "dump_last_logprobs", "impl", "tag")
+    OVERRIDE_KEYS = ("layers", "alpha", "writers", "mtp", "directions", "dump_last_logprobs", "impl", "tag",
+                     "mode", "stream_final")
 
     def __init__(self, root: Path, *, sweep_enabled: bool = False):
         self.root = Path(root)
@@ -203,18 +224,34 @@ class ProfileStore:
         mtp = spec.get("mtp", "last")
         if mtp not in MTP_MODES:
             raise ProfileError(f"unknown mtp mode {mtp!r}")
+        mode = spec.get("mode", "writer")
+        if mode not in MODES:
+            raise ProfileError(f"unknown mode {mode!r} (one of {list(MODES)})")
+        stream_final = spec.get("stream_final", mode == "stream")
+        if not isinstance(stream_final, bool):
+            raise ProfileError("stream_final must be true or false")
+        impl = spec.get("impl", "kernel")
+        alpha = _parse_alpha(spec.get("alpha"))
         prof = EffectiveProfile(
             alias=alias,
             sha=sha,
             layers=_parse_layers(spec.get("layers"), n_total) if dirs is not None else frozenset(),
-            alpha=_parse_alpha(spec.get("alpha")),
+            alpha=alpha,
             writers=writers,
             mtp=mtp,
             capture=self._capture_spec(spec),
             dump_last_logprobs=bool(spec.get("dump_last_logprobs", False)),
-            impl=spec.get("impl", "kernel"),
+            impl=impl,
+            mode=mode,
+            stream_final=stream_final and mode == "stream",
             dirs=dirs,
         )
+        if mode == "stream" and max(alpha.values()) > 1.0 and sha not in _warned_overshoot:
+            # Stream ablation at alpha 1 already removes the component; above 1
+            # it flips its sign. Allowed for sweeps, but worth a log line.
+            _warned_overshoot.add(sha)
+            logger.warning("omlx-steer: stream-mode profile %s@%s has alpha > 1 (%s): overshoot, not ablation",
+                           alias, sha, max(alpha.values()))
         with self._lock:
             self._effective[sha] = prof
         return prof

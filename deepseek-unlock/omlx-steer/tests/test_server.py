@@ -66,6 +66,8 @@ for alias, extra in (
     ("tiny-zero", {"alpha": 0.0}),
     ("tiny-sweep", {"alpha": 1.0, "sweep": True}),
     ("tiny-capture", {"alpha": 0.0, "sweep": True, "capture": {"dir": "capture"}, "dump_last_logprobs": True}),
+    ("tiny-stream", {"alpha": 1.0, "mode": "stream"}),
+    ("tiny-stream-zero", {"alpha": 0.0, "mode": "stream"}),
 ):
     (PROFILES / f"{alias}.json").write_text(json.dumps(dict(common, alias=alias, **extra)))
 log_start = LOG.stat().st_size
@@ -93,6 +95,14 @@ check("steered differs from stock", s == 200 and sig(steer) != sig(base))
 s, _, steer2 = chat("tiny-steer", P)
 check("steered deterministic", sig(steer2) == sig(steer))
 
+# -- stream mode (MTP on in the dev stand, so DSpark drafts run it too) ------------------
+s, h, szero = chat("tiny-stream-zero", P)
+check("stream alpha0 == stock (tokens + logprobs)", s == 200 and sig(szero) == sig(base))
+s, h, stream = chat("tiny-stream", P)
+check("stream differs from stock and from writer mode", s == 200 and sig(stream) != sig(base) and sig(stream) != sig(steer))
+s, _, stream2 = chat("tiny-stream", P)
+check("stream deterministic", sig(stream2) == sig(stream))
+
 # -- concurrency: rows stay isolated ---------------------------------------------------
 # oMLX itself is not batch-invariant (a request alone and the same request in a
 # batch can differ), so a row is compared with the same row of an all-stock /
@@ -112,6 +122,12 @@ for trial in range(3):
     check(f"concurrent {trial}: stock row == all-stock batch row", mixed[0] == ref_stock[0])
     check(f"concurrent {trial}: steered row == all-steered batch row", mixed[1] == ref_steer[1])
     check(f"concurrent {trial}: alpha0 row == all-stock batch row", mixed[2] == ref_stock[2])
+ref_stream = batch(["tiny-stream"] * 3)
+for trial in range(2):
+    mixed = batch([BASE, "tiny-stream", "tiny-steer"])
+    check(f"concurrent stream {trial}: stock row == all-stock batch row", mixed[0] == ref_stock[0])
+    check(f"concurrent stream {trial}: stream row == all-stream batch row", mixed[1] == ref_stream[1])
+    check(f"concurrent stream {trial}: writer row == all-steered batch row", mixed[2] == ref_steer[2])
 
 # -- override policy -----------------------------------------------------------------
 s, _, _ = chat("tiny-steer", P, extra={"omlx_steer": {"alpha": 0.5}})
@@ -123,6 +139,12 @@ s2, h2, full = chat("tiny-sweep", P)
 check("sweep override accepted, new sha", s == 200 and h1.get("x-omlx-steer") != h2.get("x-omlx-steer"),
       (h1.get("x-omlx-steer"), h2.get("x-omlx-steer")))
 check("sweep alpha1 == tiny-steer", sig(full) == sig(steer))
+s, _, swst = chat("tiny-sweep", P, extra={"omlx_steer": {"mode": "stream"}})
+check("sweep override mode stream == tiny-stream", s == 200 and sig(swst) == sig(stream))
+s, _, _ = chat("tiny-sweep", P, extra={"omlx_steer": {"mode": "bogus"}})
+check("unknown mode rejected", s == 400, s)
+s, _, _ = chat("tiny-sweep", P, extra={"omlx_steer": {"mode": "stream", "stream_final": "yes"}})
+check("non-boolean stream_final rejected", s == 400, s)
 
 # -- cache salt -------------------------------------------------------------------
 long = f"run {time.time_ns()}: " + " ".join(f"river{i} flows to sea{i % 97}." for i in range(1800))
@@ -169,4 +191,5 @@ check("no engine reload or variant switch", not bad, bad[:3])
 _, _, status = call("/v1/omlx-steer/status")
 print("stats", status["stats"])
 check("no ambiguous main-model forwards", status["stats"]["ambiguous_main"] == 0, status["stats"])
+check("no attn/ffn parity errors", status["stats"].get("parity_errors") == 0, status["stats"])
 print("RESULT", "OK" if not fails else f"FAILED {fails}")

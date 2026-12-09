@@ -14,6 +14,28 @@ Directional ablation of a writer `W` (`W' = (I - r rᵀ) W`) gives the output
 mathematically the same operation as orthogonalising its weights, without
 requantising a 4-bit checkpoint, and the projection can differ per request.
 
+That equivalence is per writer and needs care:
+
+* It holds at `alpha = 1` with the writer's own layer direction. With
+  `alpha != 1` the component along `r` after the writer is `(1 - alpha) c`;
+  at 1.25 that is a sign-flipped `-0.25 c`, added by every one of the 65
+  steered writers. That is overshoot, not ablation.
+* With per-layer directions, a writer at layer `l` is cleared of `r_l` only.
+  Its component along `r_l'` for a later layer `l'` survives, and the
+  embeddings and the unsteered layers (0-7 in the published profile) are not
+  projected at all. The residual a later layer reads therefore still carries
+  a refusal component; alpha > 1 compensates for it by overshooting.
+
+Profiles therefore have two modes (`"mode"`, default `"writer"`):
+
+* `writer`: project the outputs of the listed writers (the published
+  behaviour, unchanged).
+* `stream`: directional ablation of the residual itself, as in Arditi et al.
+  2024: every hyper-connection stream is projected,
+  `h_j <- h_j - alpha_l R_l^T (R_l h_j)`, before steered layer `l` reads it,
+  and once more after the last block (`"stream_final"`, default true in
+  stream mode). See "Stream mode" below.
+
 ## Request path
 
 ```
@@ -67,8 +89,8 @@ they produced before.
 
 The residual is `hc_mult = 4` hyper-connection streams. Each writer produces
 one `[dim]` vector per token and `hc_post` adds `post_j * x` to stream `j`;
-projecting `x` before `hc_post` equals weight orthogonalisation regardless of
-stream mixing.
+projecting `x` before `hc_post` equals orthogonalising that writer's weights
+(at alpha 1) regardless of stream mixing.
 
 | Writer | Where | Hook |
 |---|---|---|
@@ -103,6 +125,46 @@ decode and verify paths. They replace matmuls inside a writer, not the writer
 boundary, so both outputs still pass through `sum_ranks`. `Engram.__call__`
 gained a `verify` flag (MTP verify blocks of one request project row by row);
 the hooked copy follows it.
+
+## Stream mode
+
+`h_j <- h_j - alpha_l R_l^T (R_l h_j)` for each stream `j` acts on the hidden
+dimension; `comb` and `post` act on the stream index, so the projection
+commutes with the stream mixing, and at alpha 1 it is idempotent. Residual
+reads of a steered layer `l` and what keeps each one clean:
+
+| Read | Path | Hook |
+|---|---|---|
+| Engram gate (layers with Engram; runs in the model loop before the block) | all | streams projected at `Engram.__call__` input, Engram value projected too |
+| attention `hc_mixes` + `hc_pre` | generic, CED tail / replay, fused decode, verify | streams projected at `Block.__call__`, `decode_block_nb`, `decode_block_verify_nb` entry |
+| MoE `hc_mixes` + `hc_pre` (after attention's `hc_post`) | all | attention output projected with `R_l` (`sum_ranks`, 1st call) |
+| final norm / head | all | streams projected after the last block with the last steered layer's directions |
+| DSpark stage | drafts | stage input streams, attention output, last stage output |
+
+Engram: with `P_l = I - alpha R_l^T R_l` linear, `P_l h_j + g_j P_l v =
+P_l (h_j + g_j v)`, so the block receives exactly one application of `P_l` to
+the Engram-updated residual, for any alpha; the gate `g` is computed from the
+projected streams (the ablated model's read). The Engram output is marked as
+clean for its layer so the block entry does not project it twice; the same
+mark keeps `Block.__call__` -> `decode_block_verify` -> `decode_block_verify_nb`
+from projecting twice. `decode_block` and `decode_block_verify` are reached
+only through `Block.__call__`, so they need no wrapper. The MoE writer is not
+projected: the next layer's entry projection or the final projection cleans
+it. The `writers` key is not used in stream mode.
+
+The Metal kernel handles the streams unchanged: `[B, T, hc, D]` is `B` groups
+of `T * hc` vectors (verify blocks: `[B, R, hc, D]`, groups of `R * hc`).
+A stream profile with alpha > 1 is allowed (sweeps need it) and logged once.
+
+Not covered: the DSpark target hidden that the main model hands to the
+drafts is taken before the target layers' entry projection. It only affects
+draft acceptance, never the verified tokens.
+
+`tests/test_model_hooks.py` checks, on every forward path and with
+`--ced` / `--engram-ssd`, that an alpha-0 stream profile is bit-identical to
+stock, that stock rows of a mixed batch are untouched, and that every read
+above has `max_j |R_l h_j| / |h_j| < 1e-3` (the fp32 projection stored in
+bf16 leaves about 1e-4).
 
 ## Fail-closed upstream drift
 

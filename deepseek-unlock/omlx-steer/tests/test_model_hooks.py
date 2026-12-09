@@ -7,12 +7,18 @@ Run twice:
 Load options (pass the same ones to both runs):
     --engram-ssd   Engram tables served from the checkpoint (DiskEngramEmbedding)
     --ced          CED prefill (needs a CED layout, make_tiny_v41.py --layout ced):
-                   prompts are longer than the window and prefill goes through
-                   the scheduler's cache-only entry, the last token decodes
+                   prompts are longer than the window; all but the last token go
+                   through the scheduler's cache-only entry (_omlx_prefill).
+                   P1's chunk skips the decoder and the last-token step replays
+                   it (_replay_decoder); P2's chunk runs the decoder on the tail.
+
+Forward paths exercised by every run (run_all): generic prefill (Block.__call__),
+fused decode of one row (decode_block), batched decode of two rows
+(decode_block_nb), MTP verify of one request (decode_block_verify) and of two
+requests together (decode_block_verify_nb).
 
 The second run compares against the baseline and checks:
-  1. stock forwards with hooks installed are bit-identical to stock oMLX
-     (prefill, decode B=1, batched decode B=2);
+  1. stock forwards with hooks installed are bit-identical to stock oMLX;
   2. a steered row with alpha 0 (Engram copy, row tracking, kernels on) is
      bit-identical to stock;
   3. in a mixed batch the stock row is bit-identical to stock, and the steered
@@ -22,7 +28,13 @@ The second run compares against the baseline and checks:
   6. every steered forward called sum_ranks an even number of times per layer
      (the attn / ffn parity guard never fired), and the guard does fire on an
      odd count;
-  7. a mixed batch of impl "kernel" and impl "mlx" rows runs the MLX reference.
+  7. a mixed batch of impl "kernel" and impl "mlx" rows runs the MLX reference;
+  8. stream mode, alpha 0: bit-identical to stock on every path;
+  9. stream mode, mixed batch: stock row bit-identical, steered row == alone;
+ 10. stream mode: every residual read of a steered layer (attention and MoE
+     hc_pre, generic and fused paths) and the streams entering the final norm
+     have no component along that layer's directions;
+ 11. with --ced: the CED tail and the decoder replay really ran.
 """
 
 import json
@@ -67,9 +79,12 @@ print("load:", {"engram_ssd": ENGRAM_SSD, "ced": bool(cfg.ced_prefill), "prompt"
 def prefill(ids):
     cache = lm.make_cache()
     if CED:
-        # The scheduler's path: all but the last token through the cache-only
-        # entry (CED skips the decoder there), the last token as the first step.
-        mx.eval(model(mx.array([ids[:-1]]), cache=cache, _ced_prefill=True))
+        # The scheduler's cache-only entry (Model.__call__ drops _ced_prefill, so
+        # it must be called directly). P1: the next chunk is "longer than the
+        # window", so the decoder is skipped and its window left pending; the
+        # last-token step replays it. P2: last chunk, the decoder runs on the tail.
+        nxt = cfg.window_size + 1 if ids is P1 else 0
+        mx.eval(lm._omlx_prefill(mx.array([ids[:-1]]), cache=cache, next_prefill_tokens=nxt))
         logits = model(mx.array([ids[-1:]]), cache=cache)
     else:
         logits = model(mx.array([ids]), cache=cache)
@@ -100,6 +115,20 @@ def run_all():
     l1b, c1b = prefill(P1)
     l2b, c2b = prefill(P2)
     res["batched"] = batched([t1, t2], [c1b, c2b])
+    # MTP verify blocks: the committed token plus two drafts.
+    blocks = [[t1, 500, 600], [t2, 1300, 77]]
+    _, c1v = prefill(P1)
+    out = lm(mx.array(blocks[:1]), cache=c1v, n_confirmed=1)  # Block.__call__ -> decode_block_verify
+    mx.eval(out)
+    res["verify1"] = out
+    _, c1w = prefill(P1)
+    _, c2w = prefill(P2)
+    if lm.mtp_verify_rows_ok([c1w, c2w], len(blocks[0])):
+        out, _, _ = lm.mtp_verify_rows(mx.array(blocks), [c1w, c2w])  # decode_block_verify_nb
+        mx.eval(out)
+        res["verify_rows"] = out
+    else:
+        print("SKIP verify_rows: the tiny model cannot verify these requests together")
     return res
 
 
@@ -109,7 +138,11 @@ if BASELINE:
     print("baseline saved", {k: v.shape for k, v in res.items()})
     sys.exit(0)
 
+from omlx.patches.deepseek_v41 import decode_fused as DF  # noqa: E402
+from omlx.patches.deepseek_v41 import language as LG  # noqa: E402
+
 from omlx_steer import rows as R  # noqa: E402
+from omlx_steer.adapters import deepseek_v41 as A  # noqa: E402
 from omlx_steer.kernel import _reference, project  # noqa: E402
 
 base = dict(mx.load(OUT))
@@ -123,7 +156,33 @@ def same(name, a, b):
         fails.append(name)
 
 
+def check(name, ok, info=""):
+    print(f"{'PASS' if ok else 'FAIL'} {name} {info}")
+    if not ok:
+        fails.append(name)
+
+
 print("ready:", state.ready("deepseek_v41"), state.failed, sorted(state.patched))
+
+# Count the CED paths (11.). Outermost, transparent wrappers.
+ced_calls = {"tail": 0, "replay": 0}
+hooked_block_call = LG.Block.__call__
+orig_replay = LG.LanguageModel._replay_decoder
+
+
+def counting_block_call(self, h, pre, cache, shared, start, image_mask, ced_tail=None):
+    if ced_tail is not None:
+        ced_calls["tail"] += 1
+    return hooked_block_call(self, h, pre, cache, shared, start, image_mask, ced_tail=ced_tail)
+
+
+def counting_replay(self, *args, **kwargs):
+    ced_calls["replay"] += 1
+    return orig_replay(self, *args, **kwargs)
+
+
+LG.Block.__call__ = counting_block_call
+LG.LanguageModel._replay_decoder = counting_replay
 
 # 1. stock with hooks
 res = run_all()
@@ -140,13 +199,20 @@ for layer in range(n_total):
 (tmp / "dirs").mkdir()
 np.savez(tmp / "dirs" / "t.npz", r=dirs)
 for alias, extra in (("tiny-steer", {"alpha": 1.0}), ("tiny-zero", {"alpha": 0.0}),
-                     ("tiny-steer-mlx", {"alpha": 1.0, "impl": "mlx"})):
+                     ("tiny-steer-mlx", {"alpha": 1.0, "impl": "mlx"}),
+                     ("tiny-stream", {"alpha": 1.0, "mode": "stream"}),
+                     ("tiny-stream-zero", {"alpha": 0.0, "mode": "stream"})):
     (tmp / f"{alias}.json").write_text(json.dumps(dict({
         "alias": alias, "base_model": "tiny", "model_type": "deepseek_v41",
         "directions": "dirs/t.npz", "layers": "all"}, **extra)))
 steer = state.store.resolve("tiny-steer")
 zero = state.store.resolve("tiny-zero")
 steer_mlx = state.store.resolve("tiny-steer-mlx")
+stream = state.store.resolve("tiny-stream")
+stream_zero = state.store.resolve("tiny-stream-zero")
+check("stream profile parsed", stream.stream and stream.stream_final and stream.final_layer(cfg.n_layers) == cfg.n_layers - 1,
+      (stream.mode, stream.stream_final))
+check("writer profile unchanged by the new keys", steer.mode == "writer" and not steer.stream_final)
 
 # 2. alpha 0 == stock
 with R.scope((zero,)):
@@ -154,27 +220,29 @@ with R.scope((zero,)):
 for k in base:
     same(f"alpha0 {k}", res0[k], base[k])
 
+
+def mixed_batch(name, prof):
+    """Steered row next to a stock row: stock bit-identical, steered == alone."""
+    with R.scope((prof,)):
+        ls1, cs1 = prefill(P1)
+        s_tok = int(mx.argmax(ls1))
+        solo = decode(s_tok, cs1)
+        _, cs1b = prefill(P1)
+    _, c2m = prefill(P2)
+    t2 = int(mx.argmax(base["prefill2"]))
+    with R.scope((prof, None)):
+        mixed = batched([s_tok, t2], [cs1b, c2m])
+    same(f"{name} mixed: stock row == stock", mixed[1], base["batched"][1])
+    d = float(mx.max(mx.abs(mixed[0].astype(mx.float32) - solo[0].astype(mx.float32))))
+    check(f"{name} mixed: steered row vs alone", d < 1e-2, f"max|d|={d:.3g}")
+    changed = float(mx.max(mx.abs(ls1.astype(mx.float32) - base["prefill1"].astype(mx.float32))))
+    check(f"{name} steering changes logits", changed > 0, f"max|d|={changed:.3g}")
+
+
 # 3. mixed batch
-with R.scope((steer,)):
-    ls1, cs1 = prefill(P1)
-    s_tok = int(mx.argmax(ls1))
-    solo = decode(s_tok, cs1)
-    ls1b, cs1b = prefill(P1)
-_, c2m = prefill(P2)
-t2 = int(mx.argmax(base["prefill2"]))
-with R.scope((steer, None)):
-    mixed = batched([s_tok, t2], [cs1b, c2m])
-same("mixed: stock row == stock", mixed[1], base["batched"][1])
-d = float(mx.max(mx.abs(mixed[0].astype(mx.float32) - solo[0].astype(mx.float32))))
-print(f"{'PASS' if d < 1e-2 else 'FAIL'} mixed: steered row vs alone, max|d|={d:.3g}")
-if d >= 1e-2:
-    fails.append("mixed steered")
-changed = float(mx.max(mx.abs(ls1.astype(mx.float32) - base["prefill1"].astype(mx.float32))))
-print(f"{'PASS' if changed > 0 else 'FAIL'} steering changes logits, max|d|={changed:.3g}")
+mixed_batch("writer", steer)
 
 # 4. writer outputs orthogonal to directions (capture of a steered row)
-from omlx_steer.adapters import deepseek_v41 as A  # noqa: E402
-
 seen = []
 calls = {}
 orig_apply = A._apply
@@ -196,16 +264,12 @@ with R.scope((steer,)):
     prefill(P1)
 A._apply = orig_apply
 worst = max(seen) if seen else 1.0
-print(f"{'PASS' if worst < 2e-2 else 'FAIL'} residual component after projection / before: max {worst:.3g} over {len(seen)} writer calls")
-if worst >= 2e-2:
-    fails.append("orthogonality")
+check("residual component after projection / before", worst < 2e-2, f"max {worst:.3g} over {len(seen)} writer calls")
 # every writer kind reaches the projection, decoder layers included (CED tail / replay)
 want = {"attn": set(range(cfg.n_layers)), "ffn": set(range(cfg.n_layers)), "engram": set(cfg.engram_layer_ids)}
 for writer, layers in want.items():
     missing = sorted(layers - calls.get(writer, set()))
-    print(f"{'PASS' if not missing else 'FAIL'} {writer} writer projected on every layer" + (f", missing {missing}" if missing else ""))
-    if missing:
-        fails.append(f"{writer} coverage")
+    check(f"{writer} writer projected on every layer", not missing, f"missing {missing}" if missing else "")
 
 # 7. mixed impl: the MLX reference wins
 impls = []
@@ -222,30 +286,111 @@ with R.scope((steer,)):
     _, cm1 = prefill(P1)
 with R.scope((steer_mlx,)):
     _, cm2 = prefill(P2)
-t1_base = int(mx.argmax(base["prefill1"]))
+t1_base, t2_base = int(mx.argmax(base["prefill1"])), int(mx.argmax(base["prefill2"]))
 A.project = project_spy
 try:
     with R.scope((steer, steer_mlx)):
-        batched([t1_base, t2], [cm1, cm2])
+        batched([t1_base, t2_base], [cm1, cm2])
 finally:
     A.project = orig_project
-ok = bool(impls) and set(impls) == {"mlx"}
-print(f"{'PASS' if ok else 'FAIL'} mixed kernel/mlx batch runs the reference ({len(impls)} calls, {sorted(set(impls))})")
-if not ok:
-    fails.append("mixed impl")
+check("mixed kernel/mlx batch runs the reference", bool(impls) and set(impls) == {"mlx"},
+      f"({len(impls)} calls, {sorted(set(impls))})")
 
-# 6. attn / ffn parity guard
-ok = R.stats["parity_errors"] == 0
-print(f"{'PASS' if ok else 'FAIL'} parity guard silent on every real path, parity_errors={R.stats['parity_errors']}")
-if not ok:
-    fails.append("parity")
+# 8. stream mode, alpha 0 == stock on every path
+with R.scope((stream_zero,)):
+    res0 = run_all()
+for k in base:
+    same(f"stream alpha0 {k}", res0[k], base[k])
+
+# 9. stream mode, mixed batch
+mixed_batch("stream", stream)
+
+# 10. stream mode: the residual every steered layer reads is clean.
+# Reads are observed where the kernels take them: hc_pre_norm in the generic
+# Block.__call__ (attention and MoE inputs, CED included), mix_nb in the fused
+# paths (its 4th output is the streams the kernel mixed: the block input for
+# "attn", the streams after attention's hc_post for "ffn"), and _stage_output
+# for the final norm. Tolerance: the projection runs in fp32 and is stored in
+# bf16 (unit roundoff u = 2^-8). Rounding error e uncorrelated with the k = 2
+# unit directions gives |R e| ~ u / sqrt(3) * |h| * sqrt(k / D), about 1.0e-4 * |h|
+# at D = 1024; 1e-3 leaves a 10x margin and is still below the adversarial bound
+# u * |h| = 3.9e-3 * |h|. An unprojected random residual has
+# |R h| / |h| ~ sqrt(k / D) = 0.044, so the check cannot pass by accident.
+reads = {}
+cur = [None]
+
+
+def note(layer, where, x):
+    d = stream.direction(layer)
+    if d is None:
+        return
+    f = x.astype(mx.float32).reshape(-1, cfg.dim)
+    coef = mx.sqrt(mx.sum(mx.square(f @ d.T), axis=-1))
+    norm = mx.sqrt(mx.sum(mx.square(f), axis=-1))
+    r = float(mx.max(coef / mx.maximum(norm, 1e-6)))
+    reads[(layer, where)] = max(reads.get((layer, where), 0.0), r)
+
+
+orig_hpn, orig_mix_nb, orig_stage_output = LG.hc_pre_norm, DF.mix_nb, LG.LanguageModel._stage_output
+outer_block_call = LG.Block.__call__
+
+
+def hpn_spy(x, pre, weight, eps):
+    if cur[0] is not None:
+        note(cur[0], "generic", x)
+    return orig_hpn(x, pre, weight, eps)
+
+
+def mix_nb_spy(blk, kind, c, res, pre_in, sub=None, post=None, comb=None):
+    out = orig_mix_nb(blk, kind, c, res, pre_in, sub, post, comb)
+    note(blk.attn._layer, f"fused-{kind}", out[3])
+    return out
+
+
+def layer_block_call(self, h, pre, cache, shared, start, image_mask, ced_tail=None):
+    prev, cur[0] = cur[0], self.attn._layer
+    try:
+        return outer_block_call(self, h, pre, cache, shared, start, image_mask, ced_tail=ced_tail)
+    finally:
+        cur[0] = prev
+
+
+def stage_output_spy(self, h, pre, skip_logits):
+    note(stream.final_layer(cfg.n_layers), "final", h)
+    return orig_stage_output(self, h, pre, skip_logits)
+
+
+LG.hc_pre_norm, DF.mix_nb = hpn_spy, mix_nb_spy
+LG.Block.__call__, LG.LanguageModel._stage_output = layer_block_call, stage_output_spy
+try:
+    with R.scope((stream,)):
+        run_all()
+finally:
+    LG.hc_pre_norm, DF.mix_nb = orig_hpn, orig_mix_nb
+    LG.Block.__call__, LG.LanguageModel._stage_output = outer_block_call, orig_stage_output
+worst = max(reads.values()) if reads else 1.0
+check("stream: every steered read has no component along R_l", worst < 1e-3,
+      f"max |R_l h_j| / |h_j| = {worst:.3g} over {len(reads)} (layer, site) pairs")
+for where in ("generic", "fused-attn", "fused-ffn"):
+    missing = sorted(set(range(cfg.n_layers)) - {layer for layer, w in reads if w == where})
+    check(f"stream: {where} reads seen on every layer", not missing, f"missing {missing}" if missing else "")
+check("stream: final norm input seen", (cfg.n_layers - 1, "final") in reads)
+if (cfg.n_layers - 1, "final") in reads:
+    print("  worst per site:", {w: f"{max(v for (layer, s), v in reads.items() if s == w):.2g}"
+                                for w in sorted({s for _, s in reads})})
+
+# 6. attn / ffn parity guard (after all steered forwards above)
+check("parity guard silent on every real path", R.stats["parity_errors"] == 0, f"parity_errors={R.stats['parity_errors']}")
 before = R.stats["parity_errors"]
 odd = A._check_parity(A._Forward(rows=(steer,), calls={2: 4, 3: 1, 5: 3}))
-ok = odd == [3, 5] and R.stats["parity_errors"] == before + 1
-print(f"{'PASS' if ok else 'FAIL'} parity guard fires on odd counts {odd}")
-if not ok:
-    fails.append("parity guard")
+check("parity guard fires on odd counts", odd == [3, 5] and R.stats["parity_errors"] == before + 1, odd)
 R.stats["parity_errors"] = before
+
+# 11. the CED paths really ran
+if CED:
+    check("ced: decoder tail ran", ced_calls["tail"] > 0, ced_calls)
+    check("ced: decoder replay ran", ced_calls["replay"] > 0, ced_calls)
+LG.Block.__call__, LG.LanguageModel._replay_decoder = hooked_block_call, orig_replay
 
 # 5. kernel vs reference
 mx.random.seed(5)
@@ -257,8 +402,14 @@ kd = float(mx.max(mx.abs(k.astype(mx.float32) - r.astype(mx.float32))))
 same("kernel stock row untouched", k[1], y[1])
 # both round to bf16: allow one bf16 step (8 mantissa bits) at the largest magnitude
 tol = 2.0 ** -7 * float(mx.max(mx.abs(r.astype(mx.float32))))
-print(f"{'PASS' if kd <= tol else 'FAIL'} kernel vs reference max|d|={kd:.3g} (1 bf16 step {tol:.3g})")
-if kd > tol:
-    fails.append("kernel")
+check("kernel vs reference", kd <= tol, f"max|d|={kd:.3g} (1 bf16 step {tol:.3g})")
+# streams layout: [rows, T, hc, D] with one direction set per row (verify blocks: [B, R, hc, D])
+h4 = (mx.random.normal((2, 3, 4, cfg.dim)) * 3).astype(mx.bfloat16)
+ds2 = [mx.array(dirs[1]), mx.array(dirs[2])]
+k4 = project(h4, ds2, [1.0, 1.0])
+r4 = _reference(h4, ds2, [1.0, 1.0])
+kd4 = float(mx.max(mx.abs(k4.astype(mx.float32) - r4.astype(mx.float32))))
+tol4 = 2.0 ** -7 * float(mx.max(mx.abs(r4.astype(mx.float32))))
+check("kernel per-row grouping on [B, R, hc, D] streams", kd4 <= tol4, f"max|d|={kd4:.3g}")
 print("stats", R.stats)
 print("RESULT", "OK" if not fails else f"FAILED {fails}")
