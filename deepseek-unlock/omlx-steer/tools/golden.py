@@ -1,10 +1,16 @@
 """Greedy reference outputs of a live server, to prove a deployment changed nothing.
 
     golden.py record  URL KEYFILE OUT.json [--model deepseek]
-    golden.py compare URL KEYFILE REF.json [--model deepseek]
+    golden.py compare URL KEYFILE REF.json [--model deepseek] [--save RUN.json]
+    golden.py diff A.json B.json
 
 Requests run one at a time (oMLX is not batch-invariant, so concurrent traffic
 can still perturb a request; run compare twice before calling a diff real).
+Besides IDENTICAL / DIFFERENT (the whole response, log-probs included) every
+case gets a token-level line: the first generated token where the two runs
+part, and the largest log-prob difference on the common prefix. The same
+tokens with log-probs off in the last bits is batch / timing noise; a
+divergence after a near-tie (small top-2 margin) is as well.
 """
 import json
 import sys
@@ -62,7 +68,42 @@ def run(url, key, model):
     return out
 
 
+def tokens(case):
+    return [(t.get("token"), t.get("logprob"), t.get("top_logprobs") or [])
+            for t in ((case.get("logprobs") or {}).get("content") or [])]
+
+
+def token_diff(a, b):
+    """'tokens same, max |d lp| x' or 'diverge at k/n, max |d lp| before x, margin m'."""
+    ta, tb = tokens(a), tokens(b)
+    k, d = 0, 0.0
+    while k < min(len(ta), len(tb)) and ta[k][0] == tb[k][0]:
+        if ta[k][1] is not None and tb[k][1] is not None:
+            d = max(d, abs(ta[k][1] - tb[k][1]))
+        k += 1
+    if k == len(ta) == len(tb):
+        return f"tokens same ({k}), max |d lp| {d:.3g}"
+    tops = sorted((t.get("logprob", -1e9) for t in ta[k][2]), reverse=True) if k < len(ta) else []
+    margin = f", top-2 margin {tops[0] - tops[1]:.3g}" if len(tops) > 1 else ""
+    return f"diverge at token {k} of {len(ta)}/{len(tb)}, max |d lp| before {d:.3g}{margin}"
+
+
+def report(res, ref):
+    for case in ref:
+        for call in case["message"].get("tool_calls") or []:
+            call["id"] = "<random>"
+    diffs = 0
+    for i, (a, b) in enumerate(zip(res, ref)):
+        same = json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+        diffs += not same
+        print(f"case {i:2d} {a['kind']:5s} {'IDENTICAL' if same else 'DIFFERENT'}  {token_diff(a, b)}")
+    print("RESULT", "all identical" if not diffs else f"{diffs} of {len(ref)} differ")
+
+
 def main():
+    if sys.argv[1] == "diff":
+        report(json.load(open(sys.argv[2])), json.load(open(sys.argv[3])))
+        return
     mode, url, keyfile, path = sys.argv[1:5]
     model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "deepseek"
     key = open(keyfile).read().strip()
@@ -71,16 +112,9 @@ def main():
         json.dump(res, open(path, "w"))
         print(f"recorded {len(res)} cases to {path}")
         return
-    ref = json.load(open(path))
-    for case in ref:
-        for call in case["message"].get("tool_calls") or []:
-            call["id"] = "<random>"
-    diffs = 0
-    for i, (a, b) in enumerate(zip(res, ref)):
-        same = json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
-        diffs += not same
-        print(f"case {i:2d} {a['kind']:5s} {'IDENTICAL' if same else 'DIFFERENT'}")
-    print("RESULT", "all identical" if not diffs else f"{diffs} of {len(ref)} differ")
+    if "--save" in sys.argv:
+        json.dump(res, open(sys.argv[sys.argv.index("--save") + 1], "w"))
+    report(res, json.load(open(path)))
 
 
 if __name__ == "__main__":
