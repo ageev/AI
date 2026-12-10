@@ -17,7 +17,7 @@ EN | [RU](README.ru.md)
 # Repo map
 
 - [`spark/`](spark/) - the box itself: hardware, headless setup, swap vs OOM, specdec failure log, KVM/HDMI fix, launch recipes
-- [`skills/`](skills/) - sanitized real skills: the local agent's [`food-log`](skills/food-log/) + the Android [`food-widget`](skills/food-widget/) pipeline, and the cloud copilot's [`confidential-data-handling`](skills/confidential-data-handling/) guardrails
+- [`skills/`](skills/) - sanitized real skills: the local agent's [`food-log`](skills/food-log/) + the Android [`food-widget`](skills/food-widget/) pipeline, and the cloud copilot's [`confidential-data-handling`](skills/confidential-data-handling/) guardrails; the work-side pair is [`work-servicenow`](skills/work-servicenow/) (living with federated SSO on a ticket system) and [`work-achievement-log`](skills/work-achievement-log/) (a fiscal-year log that survives a review)
 - [`benchmarks/`](benchmarks/) - model bake-offs run on the Spark
 - [`converters/`](converters/) - quantization helpers
 - [`deepseek-unlock/`](deepseek-unlock/) - stock and abliterated DeepSeek-V4.1 on one copy of the weights in oMLX: the mode is picked per request by the `model` name, stock stays bit-for-bit, 97% speed; with the plugin code

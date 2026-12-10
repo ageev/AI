@@ -27,7 +27,7 @@
 # Карта репозитория
 
 - [`spark/`](spark/README.ru.md) - сама коробка: железо, headless-режим, swap против OOM, журнал провалов specdec, фикс KVM/HDMI, рецепты запуска
-- [`skills/`](skills/) - обезличенные боевые скиллы: у локального агента [`food-log`](skills/food-log/) + пайплайн Android-виджета [`food-widget`](skills/food-widget/), у облачного копилота [`confidential-data-handling`](skills/confidential-data-handling/) - его же гардрейлы; доки скиллов на английском - это язык рантайма агента
+- [`skills/`](skills/) - обезличенные боевые скиллы: у локального агента [`food-log`](skills/food-log/) + пайплайн Android-виджета [`food-widget`](skills/food-widget/), у облачного копилота [`confidential-data-handling`](skills/confidential-data-handling/) - его же гардрейлы; рабочая пара - [`work-servicenow`](skills/work-servicenow/) (как жить с федеративным SSO в тикетнице) и [`work-achievement-log`](skills/work-achievement-log/) (FY-лог, который выдерживает ревью); доки скиллов на английском - это язык рантайма агента
 - [`benchmarks/`](benchmarks/) - бейкоффы моделей на Spark
 - [`converters/`](converters/) - утилиты квантизации
 - [`deepseek-unlock/`](deepseek-unlock/) - сток и абляция DeepSeek-V4.1 на одной копии весов в oMLX: режим выбирается в каждом запросе именем `model`, сток бит в бит, 97% скорости; с кодом плагина (EN)
