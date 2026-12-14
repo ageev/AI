@@ -95,8 +95,15 @@ check("alpha0 header", s == 200 and any(k.lower() == "x-omlx-steer" for k in h),
 check("alpha0 == stock (tokens + logprobs)", sig(zero) == sig(base))
 s, h, steer = chat("tiny-steer", P)
 check("steered differs from stock", s == 200 and sig(steer) != sig(base))
+# From oMLX 0.8.6 an exact repeat reuses the cached prefix, which is not
+# bit-identical to a fresh prefill (stock behaves the same), so determinism is
+# checked between two cache hits.
 s, _, steer2 = chat("tiny-steer", P)
-check("steered deterministic", sig(steer2) == sig(steer))
+s, _, steer3 = chat("tiny-steer", P)
+check("steered deterministic (cache hit vs cache hit)", sig(steer3) == sig(steer2))
+s, _, base2 = chat(BASE, P)
+s, _, base3 = chat(BASE, P)
+check("stock deterministic (cache hit vs cache hit)", sig(base3) == sig(base2))
 
 # -- stream mode (MTP on in the dev stand, so DSpark drafts run it too) ------------------
 s, h, szero = chat("tiny-stream-zero", P)

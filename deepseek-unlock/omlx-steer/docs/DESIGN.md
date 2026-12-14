@@ -85,7 +85,7 @@ VLM image hashes, so prefix cache, paged SSD cache, boundary snapshots and MTP
 priming sidecars are all keyed by it. Stock requests produce exactly the keys
 they produced before.
 
-## Hook points (DeepSeek-V4.1, oMLX 0.8.5)
+## Hook points (DeepSeek-V4.1, oMLX 0.8.6rc2)
 
 The residual is `hc_mult = 4` hyper-connection streams. Each writer produces
 one `[dim]` vector per token and `hc_post` adds `post_j * x` to stream `j`;
@@ -125,6 +125,17 @@ decode and verify paths. They replace matmuls inside a writer, not the writer
 boundary, so both outputs still pass through `sum_ranks`. `Engram.__call__`
 gained a `verify` flag (MTP verify blocks of one request project row by row);
 the hooked copy follows it.
+
+oMLX 0.8.6rc2 changes three fused-decode functions for oQh (trellis-coded)
+checkpoints only: `_qa_kv_nb` / `_q_nb` / `_out_nb` / `_ffn_nb` choose between
+the affine path and the trellis one, and both results still go through
+`sum_ranks`. The DSpark depth controller (`_next_draft_depth`,
+`ConfidenceCut`) and the batched pre-draft condition change how many draft
+tokens are proposed, not which rows they belong to; the row scoping around
+`_dspark_draft_jobs` and `_advance_group` wraps whole calls and is unchanged.
+From 0.8.6 an exact repeat of a prompt reuses its cached prefix, which is not
+bit-identical to a fresh prefill (stock and steered alike), so determinism is
+tested between two cache hits.
 
 ## Stream mode
 

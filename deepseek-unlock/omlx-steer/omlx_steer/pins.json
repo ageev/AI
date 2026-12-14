@@ -3,10 +3,10 @@
   "DeepseekV41Cache.extract": "d63c42b556cb66f6031aed4bb0ef85e81b3ada62e8a03ff10b35ab236448eff4"
  },
  "omlx.patches.deepseek_v41.decode_fused": {
-  "decode_block": "27ff5b08b1b612da6e01ede330b99b0c64a7913b336df399cea030222c61727b",
-  "decode_block_nb": "301263ffddc63063b7b409fa14e2db0945c968cb13a36a85b102b84fc18e2cf3",
+  "decode_block": "c36fdaaf381d42a9c7084663d74a3e8795fcd8c04775a72a489e6a601889638a",
+  "decode_block_nb": "7e72087478f5f23d98ed6528c116d51a006eb837e5d53a85649575a11d2a2913",
   "decode_block_verify": "48e2284667cd3515361a7e6201b94e838f5e7a127962d635e1c34140a906eaef",
-  "decode_block_verify_nb": "5ef17f0acd3df16945c2221362c7c228dcadcb73e0914c27c9f170a966a60318"
+  "decode_block_verify_nb": "8f8687fe797e820ad685728f841af0c292c4d584d9f467b91225e947eae6ecc9"
  },
  "omlx.patches.deepseek_v41.dspark": {
   "DSparkBlock.__call__": "a68513edf888d5faf89ad4d58522aac48fca258543ad7e40381e80df54721b89",
@@ -23,13 +23,18 @@
   "LanguageModel._forward_verify_batched": "62d7b228c9d1d73928e70aee26acebaa0df6eb1723617338d05f0dcb5aea609f",
   "hc_post": "aa7c89ed508d70614f15da127e22a2e9e68be4b1cdc3636c62d78329dd3d863a"
  },
+ "omlx.patches.deepseek_v41.processing": {
+  "Processor.__call__": "ec237ba184d638c0a9ef631ee6a0b84b421c10c5d691f1a57bad8594fae18f2d",
+  "Processor.__init__": "6aac66f84ea2ed8db57304f61d6b61ee2bac3a0d0b58076b0335dfe772f6d156",
+  "Processor.apply_chat_template": "2a54b426e3f8fcade07328ff99effa452669eb7d6cb1e661111a32b4176045e4"
+ },
  "omlx.patches.mlx_lm_mtp.batch_generator": {
-  "_dspark_draft_jobs": "cbf53728911541da9cfa3b45fd88fe0e66e19cf981c8eddcfc42e08ddea5d85b",
+  "_dspark_draft_jobs": "e2ebd6e6097a8157eaf3a8a6831ffe94eb836f138c7847ad4223db3ca8554639",
   "_make_row_batch": "c5792dd5bbd2ade963a089cf13483c6fdf5f47bbe649f4abc4707ad4523cb7c7",
   "apply": "536ca26ed0c0afdf5d0646fa50b9d521370d7d8650900b2bda6dd96200fecf5c"
  },
  "omlx.patches.mlx_lm_mtp.fused_batch": {
-  "_advance_group": "63ad47501a504a01f77f4d982ae2132f524e2b1f1572a07c02cb9a7659ff97db",
+  "_advance_group": "57733e6b5f30752fe26179dcd7fef6e8e49261037486bcce4bf18f4a06bd7817",
   "_verify_rows_together": "8388d2bf5149cf31ce0efc4c7f586abfe6570c356de3b03a38d306fcf5a3125f"
  },
  "omlx.patches.mlx_lm_mtp.prompt_priming": {
@@ -41,7 +46,7 @@
   "Request.vlm_extra_keys_for_cache": "26e7e0e2b7b4fdfcd3009250b312dd2e68c6dea7de45bb07db9044b3cabdedb0"
  },
  "omlx.scheduler": {
-  "Scheduler._do_external_prefill": "2ae31348a1b3da02b33e198550341a58944c130fd7f00e02b04f1635da6ef52b",
+  "Scheduler._do_external_prefill": "5e106c80f4c8a16c7dd5279b1576383a2a0d323efdd07c77ae05b83e8f302cca",
   "Scheduler._forward_packed_prefill": "173d9860523cffb2b41db24c51e10f1eaddf2a0bf87717e4ca4b7dda2cebf5bb",
   "Scheduler._forward_prefill_chunk": "2d4449d03fa2c4b85053852da34f621c109f3ecbc21d6f1009f493fa20c24aae",
   "Scheduler._insert_prefilled_request": "420152381a3bedb72709e689b3d41675cd6aa2eba7acf3dd31ff1e0f0678ca4d",

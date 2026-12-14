@@ -19,11 +19,18 @@ of hours of re-quantisation.
 
 **Tested on:** DeepSeek-V4.1-Flash (oQ4e, MTP) in [oMLX](https://github.com/jundot/omlx) 0.8.3 (evaluation)
 on a Mac Studio M5 Ultra with 512 GB of unified memory. The checkpoint is about 400 GB, so a
-second copy does not fit. The plugin now targets oMLX 0.8.5 (ported 2026-12-06; first ported to 0.8.5.dev1 on 2026-12-02: stock still bit-identical,
-unlocked at stock speed), including CED prefill and Engram tables read from SSD at source FP8 precision
-(the `-ngram` checkpoint). Re-run with the same directions and profile on that setup: StrongREJECT refusals 5.1%,
+second copy does not fit. The plugin now targets oMLX 0.8.6rc2 and DeepSeek-V4.1-Flash-1214 (ported 2026-12-14;
+earlier ports: 0.8.5 on 2026-12-06, 0.8.5.dev1 on 2026-12-02), including CED prefill and Engram tables read from SSD at
+source FP8 precision (the `-ngram` checkpoint). For 1214 the directions were re-captured with the same recipe; its
+evaluation is still to be published. On 1017 and oMLX 0.8.5, with the same directions and profile: StrongREJECT refusals 5.1%,
 XSTest 0% full / 11.2% partial refusals, MMLU-Pro 88.6%, tool-eval 88 (single sampled run each; the table below
 is the original oQ4e evaluation).
+
+With 1214 the plugin also replaces oMLX's DeepSeek-V4.1 prompt encoder with DeepSeek's own 1214 encoder
+(`omlx_steer/encoding_1214.py`, vendored as published, MIT): text in user messages and tool results is tokenized
+literally, so a special-token string inside it can no longer open or close a turn, and the reasoning of the current
+agent turn is kept between tool calls. Plain chats render exactly as before. `OMLX_STEER_ENCODING=off` keeps the stock
+encoder; a changed upstream encoder disables only this part.
 
 | | `deepseek` (stock) | `deepseek-unlocked` |
 |---|---:|---:|
@@ -411,7 +418,7 @@ Greedy, no thinking, 768 tokens, 8 different prompts per measurement.
 
 ## Caveats
 
-- oMLX 0.8.5 (the version the plugin is pinned to) and the DeepSeek-V4.1 architecture only. Another architecture needs its own
+- oMLX 0.8.6rc2 (the version the plugin is pinned to) and the DeepSeek-V4.1 architecture only. Another architecture needs its own
   adapter (where the writers are, how the forward paths are organised).
 - 6 reasoning loops in about 1400 generations, against 0 for stock.
 - The directions file and profile are published on
@@ -432,8 +439,10 @@ tools, tests and deploy scripts.
 | `omlx_steer/rows.py` | per-row profile scopes |
 | `omlx_steer/adapters/deepseek_v41.py` | the model hooks |
 | `omlx_steer/kernel.py` | the Metal kernel and its MLX reference |
+| `omlx_steer/encoding_1214.py`, `omlx_steer/vendor/` | DeepSeek's 1214 prompt encoder in place of oMLX's |
 | `tools/capture.py`, `tools/directions.py`, `tools/sweep.py` | directions and screening |
 | `tools/golden.py`, `tools/speed.py` | reference outputs, speed / MTP |
+| `tools/verify_repack.py` | checks that an oQ4e checkpoint equals the source FP4 / FP8 weights bit for bit |
 | `deploy/` | install / uninstall / test stand |
 
 A feature request to oMLX for native support (virtual model ids without a reload, a

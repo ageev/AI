@@ -23,7 +23,7 @@ from pathlib import Path
 __version__ = "0.1.0"
 logger = logging.getLogger("omlx_steer")
 
-SUPPORTED_OMLX = ("0.8.5",)
+SUPPORTED_OMLX = ("0.8.6rc2",)
 PINS_FILE = Path(os.environ.get("OMLX_STEER_PINS") or Path(__file__).with_name("pins.json"))
 
 
@@ -52,6 +52,7 @@ class State:
         self.patched: set[str] = set()
         self.failed: dict[str, str] = {}
         self.required: dict[str, set[str]] = {}
+        self.encoding: str = "not loaded yet"
 
     def ready(self, model_type) -> bool:
         if self.failed:
@@ -80,6 +81,7 @@ class State:
             "patched": sorted(self.patched),
             "aliases": aliases,
             "stats": dict(rows.stats),
+            "encoding_1214": self.encoding,
         }
 
 
@@ -144,6 +146,19 @@ def _apply_module(state, pins, name, module, names, patch):
     patch(module)
     state.patched.add(name)
     logger.info("omlx-steer: patched %s", name)
+
+
+def _apply_encoding(state, pins, module):
+    """1214 prompt encoding; independent of steering, so it never sets state.failed."""
+    from . import encoding_1214
+
+    err = _check_pins(module, encoding_1214.PINNED[module.__name__], pins)
+    if err:
+        state.encoding = f"disabled: {err}"
+        logger.error("omlx-steer: 1214 prompt encoding not installed: %s", err)
+        return
+    encoding_1214.install(module)
+    state.encoding = "installed"
 
 
 def _apply_adapter(state, pins, adapter):
@@ -223,6 +238,12 @@ def install(profiles_dir: str | os.PathLike | None = None, *, sweep: bool | None
             state, pins, _n, module, _names, _patch
         )
     hooks[adapter["trigger"]] = lambda module: _apply_adapter(state, pins, adapter)
+    if os.environ.get("OMLX_STEER_ENCODING", "1214") == "1214":
+        from .encoding_1214 import MODULE as _enc_module
+
+        hooks[_enc_module] = lambda module: _apply_encoding(state, pins, module)
+    else:
+        state.encoding = "off (OMLX_STEER_ENCODING)"
     for name, hook in list(hooks.items()):
         if name in sys.modules:
             hook(sys.modules[name])
