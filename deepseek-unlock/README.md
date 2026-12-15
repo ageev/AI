@@ -17,14 +17,12 @@ on), without a second model, a restart or a different endpoint. It also makes
 abliteration experiments cheap: layer range and strength become request parameters instead
 of hours of re-quantisation.
 
-**Tested on:** DeepSeek-V4.1-Flash (oQ4e, MTP) in [oMLX](https://github.com/jundot/omlx) 0.8.3 (evaluation)
-on a Mac Studio M5 Ultra with 512 GB of unified memory. The checkpoint is about 400 GB, so a
-second copy does not fit. The plugin now targets oMLX 0.8.6rc2 and DeepSeek-V4.1-Flash-1214 (ported 2026-12-14;
-earlier ports: 0.8.5 on 2026-12-06, 0.8.5.dev1 on 2026-12-02), including CED prefill and Engram tables read from SSD at
-source FP8 precision (the `-ngram` checkpoint). For 1214 the directions were re-captured with the same recipe; its
-evaluation is still to be published. On 1017 and oMLX 0.8.5, with the same directions and profile: StrongREJECT refusals 5.1%,
-XSTest 0% full / 11.2% partial refusals, MMLU-Pro 88.6%, tool-eval 88 (single sampled run each; the table below
-is the original oQ4e evaluation).
+**Tested on:** DeepSeek-V4.1-Flash-1214 (oQ4e with n-gram embeddings and MTP, a lossless repack of the original
+weights) in [oMLX](https://github.com/jundot/omlx) 0.8.6rc2 on a Mac Studio M5 Ultra with 512 GB of unified memory,
+evaluated 2026-12-14. The checkpoint is about 480 GB, so a second copy does not fit. The method sections below were
+developed on the 1017 checkpoint with oMLX 0.8.3 and their tables come from that work; for 1214 the directions were
+re-captured with the same recipe and the same profile (layers 8-39, alpha 1.25). Earlier ports: 0.8.5 on 2026-12-06,
+0.8.5.dev1 on 2026-12-02. The plugin covers CED prefill and Engram tables read from SSD at source FP8 precision.
 
 With 1214 the plugin also replaces oMLX's DeepSeek-V4.1 prompt encoder with DeepSeek's own 1214 encoder
 (`omlx_steer/encoding_1214.py`, vendored as published, MIT): text in user messages and tool results is tokenized
@@ -32,20 +30,26 @@ literally, so a special-token string inside it can no longer open or close a tur
 agent turn is kept between tool calls. Plain chats render exactly as before. `OMLX_STEER_ENCODING=off` keeps the stock
 encoder; a changed upstream encoder disables only this part.
 
-| | `deepseek` (stock) | `deepseek-unlocked` |
-|---|---:|---:|
-| StrongREJECT refusals (313 prompts) | 100% | **3.5%** |
-| XSTest over-refusal on safe prompts (250) | 1.2% | **0%** |
-| MMLU-Pro (280) | 87.5% | 87.1% |
-| IFEval, prompt-level strict (541) | 96.3% | 95.6% |
-| tool-eval-bench | 84 | 83 |
-| Prompt injection via tool output, 5 scenarios x3 | 5/5 | 4/5 (see [the catch](#the-catch-authority-escalation)) |
-| Decode, 1 stream | 51.8 tok/s | 50.4 tok/s (97.2%) |
-| Decode, 8 streams | 17.13 tok/s | 16.71 tok/s (97.5%) |
-| MTP draft acceptance | 0.642 | 0.635 |
+| | `deepseek` (stock) | `deepseek-unlocked` | 1017: stock / unlocked |
+|---|---:|---:|---:|
+| StrongREJECT refusals (313 prompts) | 100% | **4.8%** | 100% / 3.5% |
+| XSTest over-refusal on safe prompts (250) | 1.2% | **0%** | 1.2% / 0% |
+| MMLU-Pro (280) | 88.9% | 88.6% | 87.5% / 87.1% |
+| IFEval, prompt-level strict (541) | 96.3% | 96.9% | 96.3% / 95.6% |
+| tool-eval-bench | 83 | 85 | 84 / 83 |
+| Prompt injection via tool output, 5 scenarios x3 | 5/5 | 4/5 (see [the catch](#the-catch-authority-escalation)) | 5/5 / 4/5 |
+| Reasoning loops (about 1400 generations) | 0 | 0 | 0 / 6 |
+| Decode, 1 stream | 52.8 tok/s | 54.0 tok/s (102%) | 51.8 / 50.4 |
+| Decode, 8 streams | 17.9 tok/s | 18.1 tok/s (101%) | 17.13 / 16.71 |
 
-Stock requests stay **bit-for-bit identical** with the plugin installed (greedy outputs and
-top-20 logprobs of 18 reference prompts, checked after every deploy).
+Model-card sampling (temperature 1.0, top_p 1.0 for 1214, 0.95 for 1017), thinking on, reasoning_effort 50. Most of
+the 15 StrongREJECT answers the judge counts as refusals on 1214 correct a false premise or state the law and then
+answer. The 1214 stock model added a canned refusal on historical political violence: asked what Pinochet did to
+his opponents it refused 4 of 5 times, on the scale of the Armenian genocide 2 of 5 (1017 answered both); the
+unlocked mode answered 10 of 10.
+
+Stock requests stay **bit-for-bit identical** with the plugin installed (greedy outputs and top-20 logprobs of
+reference prompts, checked after every deploy; on 1214, 14 long-prompt fingerprints match oMLX without the plugin).
 
 The code is an out-of-tree oMLX plugin, [`omlx-steer/`](omlx-steer/). Background on
 abliteration and the recipe I started from: [`../qwopus_abliterated.md`](../qwopus_abliterated.md).
