@@ -14,7 +14,8 @@ layer reads them (directional ablation, Arditi et al. 2024); see
 
 Status: works with oMLX 0.8.6rc2 (ported from 0.8.5 on 2026-12-14) and the DeepSeek-V4.1 model family
 (1017 and 1214 checkpoints)
-(hyper-connections, Engram, DSpark MTP). Other architectures need an adapter.
+(hyper-connections, Engram, DSpark MTP). Other architectures need an adapter, see
+[docs/PORTING.md](docs/PORTING.md).
 Tested load modes: Engram tables in RAM or on SSD (`deepseek_v41_engram_ssd_offload`),
 4-bit affine or source FP8 tables (the `-ngram` checkpoints), CED prefill on or off.
 
