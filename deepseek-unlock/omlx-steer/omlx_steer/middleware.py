@@ -8,6 +8,9 @@
   mode is on and only for sweep profiles; otherwise the request gets 400,
   never a silent ignore.
 * Steered responses carry ``X-Omlx-Steer: <alias>@<sha>``.
+* An alias whose profile does not fit the loaded model (hidden size, layer
+  count, ``model_fingerprint``) answers 503 once the adapter has seen the
+  model; the first steered forward performs the same check and fails.
 * An alias whose adapter is not ready answers 503 (oMLX's ``model_fallback``
   would otherwise silently serve the stock model under the alias name).
 * ``GET /v1/models`` lists the aliases; ``GET /v1/models/{alias}`` answers
@@ -86,6 +89,10 @@ class SteerMiddleware:
             profile = store.resolve(model, override)
         except (ProfileError, OSError, ValueError) as exc:
             return await _error(send, 400, f"steering profile error: {exc}")
+        info = R.models.get(raw.get("model_type"))
+        err = profile.model_error(**info) if info else None
+        if err:
+            return await _error(send, 503, f"steering model '{model}' does not fit the loaded model: {err}")
         data["model"] = raw["base_model"]
         new_body = json.dumps(data).encode()
         headers = [(k, v) for k, v in scope["headers"] if k.lower() != b"content-length"]

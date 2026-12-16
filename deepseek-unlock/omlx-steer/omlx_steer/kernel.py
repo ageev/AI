@@ -12,7 +12,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
-MAX_K = 4
+from .profiles import MAX_K
 
 _SOURCE = r"""
     // One threadgroup per token row. y: [rows, D] (T), r: [groups, K, D] f32,
@@ -93,6 +93,11 @@ def project(y, dirs, alphas, impl="kernel"):
         return y
     shape = y.shape
     width = shape[-1]
+    for d in dirs:
+        # The kernel strides the directions by the activation width: a wider or
+        # narrower direction would be read misaligned or out of bounds.
+        if d is not None and d.shape[-1] != width:
+            raise ValueError(f"direction width {d.shape[-1]} != activation width {width}")
     alphas = [0.0 if d is None else float(a) for d, a in zip(dirs, alphas)]
     if impl == "mlx":
         return _reference(y.reshape(n, -1, width), dirs, alphas).reshape(shape)

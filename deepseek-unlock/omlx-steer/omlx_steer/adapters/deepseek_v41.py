@@ -60,14 +60,17 @@ affects draft acceptance, never the verified tokens.
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import mlx.core as mx
+import numpy as np
 
 from .. import rows as R
 from ..kernel import project
+from ..profiles import ProfileError
 
 logger = logging.getLogger("omlx_steer")
 
@@ -186,6 +189,26 @@ def _stream_out(st: _Forward, layer: int, n_layers: int, out):
     h = project(h, dirs, alphas, impl=_impl(rows, dirs))
     st.final = h
     return (h, *out[1:])
+
+
+def model_fingerprint(model) -> str:
+    """16 hex digits identifying a checkpoint: sha256 of the hyper-connection
+    bias vectors of the first and last block (small, unquantized, trained),
+    so a re-quantization of the same checkpoint keeps its fingerprint."""
+    parts = [model.layers[0].hc_attn_base, model.layers[-1].hc_ffn_base]
+    data = b"".join(np.asarray(x.astype(mx.float32)).tobytes() for x in parts)
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def _model_info(model) -> dict:
+    info = getattr(model, "_steer_info", None)
+    if info is None:
+        c = model._config
+        info = {"n_layers": c.n_layers, "n_mtp": int(getattr(c, "n_mtp_layers", 0) or 0),
+                "hidden": c.dim, "fingerprint": model_fingerprint(model)}
+        object.__setattr__(model, "_steer_info", info)
+    R.models[MODEL_TYPE] = info
+    return info
 
 
 _parity_logged = [False]
@@ -382,12 +405,19 @@ def install(modules) -> None:
     def _forward(self, input_ids, cache=None, inputs_embeds=None, token_types=None, **kwargs):
         if FWD.get() is not None:  # nested (e.g. replay): keep the outer state
             return orig_forward(self, input_ids, cache, inputs_embeds, token_types, **kwargs)
+        info = _model_info(self)
         try:
             rows = R.resolve(int(input_ids.shape[0]))
         except R.AmbiguousRows as exc:
             raise _MtpStepFallback(str(exc)) from exc
         if all(p is None for p in rows):
             return orig_forward(self, input_ids, cache, inputs_embeds, token_types, **kwargs)
+        for p in rows:
+            err = None if p is None else p.model_error(**info)
+            if err:
+                # Fail the forward rather than steer with directions made for
+                # another model; the middleware answers 503 from now on.
+                raise ProfileError(f"steering profile {p.alias}@{p.sha} does not fit the loaded model: {err}")
         R.stats["steered_forwards"] += 1
         if not getattr(self, "_steer_engram_ids", False):
             for i, layer in enumerate(self.layers):

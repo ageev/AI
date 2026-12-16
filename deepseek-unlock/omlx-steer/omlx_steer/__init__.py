@@ -81,6 +81,7 @@ class State:
             "patched": sorted(self.patched),
             "aliases": aliases,
             "stats": dict(rows.stats),
+            "models": {k: dict(v) for k, v in rows.models.items()},
             "encoding_1214": self.encoding,
         }
 

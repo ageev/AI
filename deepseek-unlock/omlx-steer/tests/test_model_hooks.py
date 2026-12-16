@@ -45,6 +45,11 @@ The second run compares against the baseline and checks:
      give the mean block activations of exactly the generated tokens (not the
      rejected draft), close to their last-token captures; stop_id ends the
      average early.
+ 14. fail-closed model check: the adapter reports the loaded model's shape and
+     fingerprint; a profile with another model's fingerprint or a directions
+     file of the wrong width fails the steered forward with ProfileError
+     instead of steering; the right fingerprint steers as without one; the
+     kernel refuses a direction whose width differs from the activations.
 """
 
 import json
@@ -566,5 +571,40 @@ r4 = _reference(h4, ds2, [1.0, 1.0])
 kd4 = float(mx.max(mx.abs(k4.astype(mx.float32) - r4.astype(mx.float32))))
 tol4 = 2.0 ** -7 * float(mx.max(mx.abs(r4.astype(mx.float32))))
 check("kernel per-row grouping on [B, R, hc, D] streams", kd4 <= tol4, f"max|d|={kd4:.3g}")
+
+# 14. fail-closed model check
+from omlx_steer.profiles import ProfileError  # noqa: E402
+
+info = R.models.get("deepseek_v41") or {}
+check("adapter reports the loaded model", info.get("n_layers") == cfg.n_layers and info.get("hidden") == cfg.dim
+      and info.get("n_mtp") == cfg.n_mtp_layers and len(info.get("fingerprint") or "") == 16, info)
+check("fingerprint is stable", A.model_fingerprint(lm) == info.get("fingerprint"))
+wide = np.zeros((n_total, 2, cfg.dim * 2), np.float32)
+for layer in range(n_total):
+    wide[layer] = np.linalg.qr(rng.standard_normal((cfg.dim * 2, 2)))[0].T
+np.savez(tmp / "dirs" / "wide.npz", r=wide)
+base_spec = {"base_model": "tiny", "model_type": "deepseek_v41", "directions": "dirs/t.npz", "layers": "all", "alpha": 1.0}
+for alias, extra in (("tiny-fp-ok", {"model_fingerprint": info.get("fingerprint")}),
+                     ("tiny-fp-other", {"model_fingerprint": "ffffffffffffffff"}),
+                     ("tiny-wide", {"directions": "dirs/wide.npz"})):
+    (tmp / f"{alias}.json").write_text(json.dumps(dict(base_spec, alias=alias, **extra)))
+for alias, needle in (("tiny-fp-other", "loaded model is"), ("tiny-wide", "hidden size")):
+    try:
+        with R.scope((state.store.resolve(alias),)):
+            prefill(P1)
+        check(f"{alias}: steered forward refused", False)
+    except ProfileError as exc:
+        check(f"{alias}: steered forward refused", needle in str(exc), str(exc))
+with R.scope((state.store.resolve("tiny-fp-ok"),)):
+    l_ok, _ = prefill(P1)
+with R.scope((steer,)):
+    l_plain, _ = prefill(P1)
+same("right fingerprint steers like no fingerprint", l_ok, l_plain)
+try:
+    project(y, [mx.array(wide[3]), None, None], [1.0, 0.0, 0.0])
+    check("kernel refuses a direction of another width", False)
+except ValueError as exc:
+    check("kernel refuses a direction of another width", "width" in str(exc), str(exc))
+
 print("stats", R.stats)
 print("RESULT", "OK" if not fails else f"FAILED {fails}")

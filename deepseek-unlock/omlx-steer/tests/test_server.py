@@ -83,6 +83,30 @@ check("model lookup by alias", code == 200 and dict(one, created=0) == dict(base
 _, _, status = call("/v1/omlx-steer/status")
 check("status ready", all(a["ready"] for a in status["aliases"].values()), status["aliases"])
 
+# -- fail-closed: a profile made for another model ---------------------------------
+# Run first after a fresh start: until a forward has run, the middleware does not
+# know the model, so the request reaches the engine and the steered forward
+# itself must refuse; the engine must survive it. After that the middleware
+# knows the model and answers 503 at the door.
+(PROFILES / "tiny-fp-other.json").write_text(json.dumps(dict(
+    common, alias="tiny-fp-other", alpha=1.0, model_fingerprint="ffffffffffffffff")))
+known = bool(status.get("models"))
+s1, _, b1 = chat("tiny-fp-other", f"run {time.time_ns()}: hello", max_tokens=4)
+check("profile for another model refused" + (" (at the door)" if known else " (in the forward)"),
+      s1 >= 400 or "error" in json.dumps(b1), (s1, json.dumps(b1)[:300]))
+s2, _, _ = chat(BASE, f"run {time.time_ns()}: still alive?", max_tokens=4)
+check("stock served after the refusal", s2 == 200, s2)
+s3, _, b3 = chat("tiny-fp-other", f"run {time.time_ns()}: hello again", max_tokens=4)
+check("then refused at the door with 503", s3 == 503 and "does not fit" in json.dumps(b3), (s3, json.dumps(b3)[:300]))
+_, _, status = call("/v1/omlx-steer/status")
+fp = (status.get("models", {}).get("deepseek_v41") or {}).get("fingerprint")
+check("status reports the model fingerprint", isinstance(fp, str) and len(fp) == 16, status.get("models"))
+(PROFILES / "tiny-fp-ok.json").write_text(json.dumps(dict(common, alias="tiny-fp-ok", alpha=1.0, model_fingerprint=fp)))
+s4, _, _ = chat("tiny-fp-ok", f"run {time.time_ns()}: hello", max_tokens=4)
+check("right fingerprint served", s4 == 200, s4)
+for alias in ("tiny-fp-other", "tiny-fp-ok"):
+    (PROFILES / f"{alias}.json").unlink()
+
 # -- stock invariance -------------------------------------------------------------
 # A fresh prompt per run: every profile sha salts its own prefix-cache entries and
 # the SSD cache outlives restarts, so a fixed prompt would read KV that an earlier

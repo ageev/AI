@@ -120,5 +120,75 @@ with tempfile.TemporaryDirectory() as tmp:
     except ProfileError as exc:
         check("positions without capture rejected", True, str(exc))
 
+# -- fail-closed checks of the directions file and of the model ---------------
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / "dirs").mkdir()
+    rng = np.random.default_rng(3)
+    good = np.zeros((9, 2, 16), np.float32)
+    for layer in range(6):  # rows 6-8 (MTP) stay zero
+        good[layer] = np.linalg.qr(rng.standard_normal((16, 2)))[0].T
+    variants = {"good": good}
+    v = good.copy(); v[3, 0, 5] = np.nan; variants["nan"] = v
+    v = good.copy(); v[2, 1] *= 1.01; variants["long"] = v
+    v = good.copy(); v[4, 1] = (good[4, 0] + good[4, 1]) / np.sqrt(2); variants["skew"] = v
+    variants["k5"] = np.zeros((9, 5, 16), np.float32)
+    for name, arr in variants.items():
+        np.savez(root / "dirs" / f"{name}.npz", r=arr)
+    np.savez(root / "dirs" / "int.npz", r=np.zeros((9, 2, 16), np.int32))
+    np.savez(root / "dirs" / "noR.npz", x=good)
+
+    def prof(alias, directions, **extra):
+        spec = {"alias": alias, "base_model": "tiny", "model_type": "deepseek_v41",
+                "directions": f"dirs/{directions}.npz", **extra}
+        (root / f"{alias}.json").write_text(json.dumps(spec))
+
+    prof("ok", "good", layers=["1-5"])
+    prof("all", "good", layers="all")
+    for name in ("nan", "long", "skew", "k5", "int", "noR"):
+        prof(name, name, layers=["1-5"])
+    prof("gap", "good", layers=["4-7"])
+    prof("neg", "good", layers=[-1])
+    prof("own", "good", layers=["1-5"], mtp="own")
+    prof("fp", "good", layers=["1-5"], model_fingerprint="0123456789abcdef")
+    prof("fp-bad", "good", layers=["1-5"], model_fingerprint="0123")
+    store = ProfileStore(root)
+
+    def refused(alias, needle):
+        try:
+            store.resolve(alias)
+            check(f"{alias}: refused", False)
+        except ProfileError as exc:
+            check(f"{alias}: refused ({needle})", needle in str(exc), str(exc))
+
+    refused("nan", "not finite at layers 3")
+    refused("long", "not unit norm at layers 2")
+    refused("skew", "not orthogonal at layers 4")
+    refused("k5", "at most 4")
+    refused("int", "floating point")
+    refused("noR", "no 'r' array")
+    refused("gap", "without directions: 6-7")
+    refused("neg", "without directions: -1")
+    refused("fp-bad", "16 lowercase hex")
+    ok = store.resolve("ok")
+    check("valid file resolves", ok.projects and ok.layers == frozenset(range(1, 6)))
+    check("layers 'all' tolerates zero rows", store.resolve("all").projects)
+
+    model = dict(n_layers=6, n_mtp=3, hidden=16, fingerprint="0123456789abcdef")
+    check("fitting model: no error", ok.model_error(**model) is None)
+    check("hidden size mismatch", "hidden size is 32" in (ok.model_error(**dict(model, hidden=32)) or ""))
+    check("too few layers in the file", "the model has 12" in (ok.model_error(**dict(model, n_layers=12)) or ""))
+    check("explicit layer beyond the model",
+          "steers layer 5" in (ok.model_error(**dict(model, n_layers=4, n_mtp=1)) or ""),
+          ok.model_error(**dict(model, n_layers=4, n_mtp=1)))
+    check("mtp 'own' without MTP rows", "MTP rows [6, 7, 8]" in (store.resolve("own").model_error(**model) or ""))
+    fp = store.resolve("fp")
+    check("fingerprint match", fp.model_error(**model) is None)
+    check("fingerprint mismatch", "loaded model is ffffffffffffffff" in
+          (fp.model_error(**dict(model, fingerprint="ffffffffffffffff")) or ""))
+    check("profiles without a fingerprint accept any model",
+          ok.model_error(**dict(model, fingerprint="ffffffffffffffff")) is None)
+    check("fingerprint is part of the sha", fp.sha != ok.sha)
+
 print("RESULT", "OK" if not fails else f"FAILED {fails}")
 sys.exit(1 if fails else 0)

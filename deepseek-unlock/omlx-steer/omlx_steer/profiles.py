@@ -6,6 +6,13 @@ float32 ``[n_layers_total, k, hidden]``, orthonormal rows per layer, zero rows
 where a layer has no direction). The effective profile of a request is the
 file content plus an optional sweep override; its sha goes into the prefix
 cache key, so a changed profile never shares KV with an older one.
+
+Directions are checked fail-closed: a file that is not finite, not unit norm,
+not orthonormal per layer, or lacks a direction for a layer the profile steers
+is refused, never repaired (renormalising would hide a corrupted file). The
+adapter also checks a profile against the loaded model before its first
+steered forward (``EffectiveProfile.model_error``): hidden size, layer count
+and, if the profile names one, the model fingerprint.
 """
 
 from __future__ import annotations
@@ -30,6 +37,9 @@ MTP_MODES = ("last", "own", "none")
 # behaviour). "stream": ablate the directions from the residual streams before
 # every steered layer reads them (see adapters/deepseek_v41.py).
 MODES = ("writer", "stream")
+MAX_K = 4  # directions per layer the kernel supports
+UNIT_TOL = 1e-3  # |norm - 1| and |R R^T - I| tolerance of a directions file
+_FINGERPRINT = re.compile(r"[0-9a-f]{16}")
 _warned_overshoot: set = set()
 
 
@@ -56,8 +66,12 @@ class EffectiveProfile:
     dump_logprobs: dict[str, Any] | None = None
     # Capture positions beyond the last prompt token (see _parse_positions).
     positions: dict[str, Any] | None = None
+    # Expected model fingerprint (profile key "model_fingerprint"), see model_error.
+    fingerprint: str | None = None
+    layers_explicit: bool = False
     dirs: Any = field(repr=False, compare=False, default=None)  # np.ndarray [L, k, D]
     _mx: dict = field(repr=False, compare=False, default_factory=dict)
+    _checked: dict = field(repr=False, compare=False, default_factory=dict)
 
     @property
     def salt(self) -> str:
@@ -94,6 +108,31 @@ class EffectiveProfile:
             return self._rows(n_layers + stage)
         return self._rows(n_layers - 1)  # "last"
 
+    def model_error(self, n_layers: int, n_mtp: int, hidden: int, fingerprint: str | None) -> str | None:
+        """Why this profile cannot steer the given model, or None (cached per model)."""
+        key = (n_layers, n_mtp, hidden, fingerprint)
+        if key not in self._checked:
+            self._checked[key] = self._model_error(n_layers, n_mtp, hidden, fingerprint)
+        return self._checked[key]
+
+    def _model_error(self, n_layers, n_mtp, hidden, fingerprint):
+        if self.fingerprint is not None and fingerprint != self.fingerprint:
+            return f"profile is for model {self.fingerprint}, the loaded model is {fingerprint}"
+        if not self.projects:
+            return None
+        total, _, width = self.dirs.shape
+        if width != hidden:
+            return f"directions have width {width}, the model's hidden size is {hidden}"
+        if total < n_layers:
+            return f"directions cover {total} layers, the model has {n_layers}"
+        if self.layers_explicit and max(self.layers) >= n_layers + n_mtp:
+            return f"profile steers layer {max(self.layers)}, the model has {n_layers} + {n_mtp} MTP"
+        if self.mtp == "own":
+            empty = [i for i in range(n_layers, n_layers + n_mtp) if i >= total or not self.dirs[i].any()]
+            if empty:
+                return f"mtp 'own' but no directions for MTP rows {empty}"
+        return None
+
     def alpha_for(self, layer: int) -> float:
         return self.alpha.get(layer, self.alpha.get(-1, 1.0))
 
@@ -122,6 +161,44 @@ def _parse_layers(spec, n_total: int) -> frozenset[int]:
         else:
             out.add(int(item))
     return frozenset(out)
+
+
+def _ranges(ids) -> str:
+    """[1, 2, 3, 7] -> "1-3,7"."""
+    out, ids = [], sorted(ids)
+    i = 0
+    while i < len(ids):
+        j = i
+        while j + 1 < len(ids) and ids[j + 1] == ids[j] + 1:
+            j += 1
+        out.append(str(ids[i]) if i == j else f"{ids[i]}-{ids[j]}")
+        i = j + 1
+    return ",".join(out)
+
+
+def validate_dirs(dirs: np.ndarray) -> None:
+    """Raise ProfileError unless ``dirs`` [layers, k, hidden] holds, per layer,
+    orthonormal rows or exact zero rows (no direction)."""
+    if dirs.ndim != 3 or 0 in dirs.shape:
+        raise ProfileError(f"directions must be [layers, k, hidden], got shape {list(dirs.shape)}")
+    if dirs.shape[1] > MAX_K:
+        raise ProfileError(f"at most {MAX_K} directions per layer, got {dirs.shape[1]}")
+    finite = np.isfinite(dirs).all(axis=(1, 2))
+    if not finite.all():
+        raise ProfileError(f"directions are not finite at layers {_ranges(np.flatnonzero(~finite))}")
+    d = dirs.astype(np.float64)
+    norms = np.linalg.norm(d, axis=-1)  # [layers, k]
+    live = norms > 0
+    bad = sorted({int(i) for i in np.argwhere(live & (np.abs(norms - 1.0) > UNIT_TOL))[:, 0]})
+    if bad:
+        raise ProfileError(f"directions are not unit norm at layers {_ranges(bad)}")
+    bad = []
+    for layer in range(d.shape[0]):
+        rows = d[layer][live[layer]]
+        if len(rows) > 1 and np.abs(rows @ rows.T - np.eye(len(rows))).max() > UNIT_TOL:
+            bad.append(layer)
+    if bad:
+        raise ProfileError(f"directions are not orthogonal at layers {_ranges(bad)}")
 
 
 def _parse_alpha(spec) -> dict[int, float]:
@@ -263,9 +340,16 @@ class ProfileStore:
         data = path.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
         with np.load(path) as npz:
-            dirs = np.asarray(npz["r"], dtype=np.float32)
-        if dirs.ndim != 3:
-            raise ProfileError("directions must be [layers, k, hidden]")
+            if "r" not in npz.files:
+                raise ProfileError(f"{rel}: no 'r' array")
+            r = npz["r"]
+        if r.dtype.kind != "f":
+            raise ProfileError(f"{rel}: directions must be floating point, got {r.dtype}")
+        dirs = np.asarray(r, dtype=np.float32)
+        try:
+            validate_dirs(dirs)
+        except ProfileError as exc:
+            raise ProfileError(f"{rel}: {exc}") from None
         with self._lock:
             self._dirs[str(path)] = (mtime, sha, dirs)
         return sha, dirs
@@ -307,10 +391,19 @@ class ProfileStore:
             raise ProfileError("stream_final must be true or false")
         impl = spec.get("impl", "kernel")
         alpha = _parse_alpha(spec.get("alpha"))
+        fingerprint = spec.get("model_fingerprint")
+        if fingerprint is not None and not (isinstance(fingerprint, str) and _FINGERPRINT.fullmatch(fingerprint)):
+            raise ProfileError("model_fingerprint must be 16 lowercase hex digits (see /v1/omlx-steer/status)")
+        layers_explicit = spec.get("layers") not in (None, "all")
+        layers = _parse_layers(spec.get("layers"), n_total) if dirs is not None else frozenset()
+        if dirs is not None and layers_explicit:
+            missing = [layer for layer in layers if not 0 <= layer < n_total or not dirs[layer].any()]
+            if missing:
+                raise ProfileError(f"profile steers layers without directions: {_ranges(missing)}")
         prof = EffectiveProfile(
             alias=alias,
             sha=sha,
-            layers=_parse_layers(spec.get("layers"), n_total) if dirs is not None else frozenset(),
+            layers=layers,
             alpha=alpha,
             writers=writers,
             mtp=mtp,
@@ -321,6 +414,8 @@ class ProfileStore:
             stream_final=stream_final and mode == "stream",
             dump_logprobs=_parse_dump(spec.get("dump_logprobs"), spec.get("capture")),
             positions=_parse_positions(spec.get("positions"), spec.get("capture")),
+            fingerprint=fingerprint,
+            layers_explicit=layers_explicit,
             dirs=dirs,
         )
         if mode == "stream" and max(alpha.values()) > 1.0 and sha not in _warned_overshoot:

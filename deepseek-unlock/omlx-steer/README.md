@@ -50,6 +50,15 @@ A profile is a file `~/omlx-steer-data/profiles/<alias>.json`:
 (orthonormal rows per layer, k <= 4). Profiles are re-read on change; the
 weights are untouched. `GET /v1/omlx-steer/status` reports readiness.
 
+The directions are checked, never repaired: a file with non-finite values,
+rows that are not unit norm or not orthogonal within a layer, or no direction
+for a layer the profile steers makes the alias answer 400. Before the first
+steered forward the profile is checked against the loaded model (hidden size,
+layer count); a mismatch fails that forward and the alias answers 503. The
+optional key `"model_fingerprint"` binds a profile to one checkpoint: copy the
+value from `models` in `/v1/omlx-steer/status`. It is computed from a few
+unquantized weights, so it survives re-quantization of the same checkpoint.
+
 Responses of steered requests carry `X-Omlx-Steer: <alias>@<sha>`.
 
 Sweep mode (`OMLX_STEER_SWEEP=1`) enables profiles marked `"sweep": true` and

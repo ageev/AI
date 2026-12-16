@@ -38,6 +38,10 @@ _by_uid: "OrderedDict[tuple[int, int], Any]" = OrderedDict()
 _MAX = 8192
 
 stats = {"ambiguous_main": 0, "ambiguous_draft": 0, "steered_forwards": 0, "parity_errors": 0}
+# model_type -> shape and fingerprint of the loaded model, set by the adapter on
+# every forward; the middleware checks profiles against it before admitting a
+# request, and /v1/omlx-steer/status shows it.
+models: dict = {}
 
 
 class AmbiguousRows(RuntimeError):
