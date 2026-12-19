@@ -8,10 +8,10 @@ import json
 
 from omlx_steer import PINS_FILE, source_hash
 from omlx_steer.adapters import deepseek_v41
-from omlx_steer import encoding_1214, integration
+from omlx_steer import integration
 
 pins = {}
-for table in (integration.PINNED, deepseek_v41.PINNED, encoding_1214.PINNED):
+for table in (integration.PINNED, deepseek_v41.PINNED):
     for module_name, names in table.items():
         module = importlib.import_module(module_name)
         pins.setdefault(module_name, {})

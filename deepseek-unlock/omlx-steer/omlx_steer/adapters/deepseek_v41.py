@@ -6,7 +6,7 @@ that ``hc_post`` adds into all four streams with weights ``post_j``. Projecting
 that vector before ``hc_post`` is exactly equivalent to orthogonalising the
 writer's output weights, independent of the stream mixing.
 
-Hook points (oMLX 0.8.6rc2, ``omlx/patches/deepseek_v41``):
+Hook points (oMLX 0.8.7, ``omlx/patches/deepseek_v41``):
   * ``Block.sum_ranks`` - every path (generic, fused decode, batched decode,
     MTP verify) passes the attention output and the MoE output through it,
     in that order, right before they enter the streams.
@@ -55,6 +55,10 @@ streams, attention output, and the last stage's output with stream_final).
 Not covered: the DSpark target hidden that the main model hands to the
 drafts is captured before the target layers' entry projection; it only
 affects draft acceptance, never the verified tokens.
+
+Packed prefill (``LanguageModel._forward_packed``, oMLX 0.8.7) bypasses
+``sum_ranks``; steered requests are kept out of packs by the scheduler
+integration (``Request.packed_prefill_excluded``).
 """
 
 from __future__ import annotations
@@ -432,6 +436,10 @@ def install(modules) -> None:
             # request prefills the full decoder. Opt-in rows only.
             if kwargs.get("_ced_prefill"):
                 kwargs = dict(kwargs, _ced_prefill=False)
+            # Prefill chunks skip the vocabulary projection (skip_lm_head);
+            # a dump needs it at every prompt position.
+            if kwargs.get("skip_logits"):
+                kwargs = dict(kwargs, skip_logits=False)
             start = _cache_size(cache)
         st = _Forward(rows=rows)
         token = FWD.set(st)
@@ -451,10 +459,10 @@ def install(modules) -> None:
 
     orig_fdb = LanguageModel._forward_decode_batched
 
-    def _forward_decode_batched(self, input_ids, cache, skip_logits=False):
+    def _forward_decode_batched(self, input_ids, cache, skip_logits=False, capture=False):
         st = FWD.get()
         if st is None:
-            return orig_fdb(self, input_ids, cache, skip_logits)
+            return orig_fdb(self, input_ids, cache, skip_logits, capture)
         b = int(input_ids.shape[0])
         if st.mode == "positional":  # a MAX_BATCH chunk of an outer batched call
             off = st.cursor
@@ -464,7 +472,7 @@ def install(modules) -> None:
         saved = (st.mode, st.offset, st.n, st.cursor)
         st.mode, st.offset, st.n, st.cursor = "positional", off, b, off
         try:
-            return orig_fdb(self, input_ids, cache, skip_logits)
+            return orig_fdb(self, input_ids, cache, skip_logits, capture)
         finally:
             st.mode, st.offset, st.n, st.cursor = saved
 
@@ -488,7 +496,7 @@ def install(modules) -> None:
 
 
 def _make_engram_call(engram_mod):
-    """Engram.__call__ of oMLX 0.8.5 / 0.8.6rc2 (unchanged) with ``value`` passed through ``proj``."""
+    """Engram.__call__ of oMLX 0.8.5 to 0.8.7 (unchanged) with ``value`` passed through ``proj``."""
     import math
 
     import numpy as np

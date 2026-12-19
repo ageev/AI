@@ -44,6 +44,10 @@ def patch_request(mod) -> None:
         object.__setattr__(self, "_omlx_steer", profile)
         if profile is not None:
             R.note_request(self.request_id, profile)
+            # A packed prefill (V4.1 since oMLX 0.8.7) runs several requests as
+            # one sequence without Block.sum_ranks, so it cannot steer per row:
+            # steered requests prefill alone, as they did before packing existed.
+            self.packed_prefill_excluded = True
             if profile.capture is not None:
                 self.skip_cache_store = True  # probe KV must not enter the shared cache
 
@@ -136,9 +140,11 @@ def patch_scheduler(mod) -> None:
     def _forward_packed_prefill(self, plans):
         profiles = tuple(_profile(p.state.request) for p in plans)
         if any(p is not None for p in profiles):
-            # Packed rows share one sequence; their rows cannot be told apart.
+            # Unreachable while Request.__init__ excludes steered requests from
+            # packing; a failed pack makes oMLX retry each row alone.
             raise RuntimeError("omlx-steer: packed prefill of steered requests is unsupported")
-        return orig_packed(self, plans)
+        with R.scope(None, "prefill"):
+            return orig_packed(self, plans)
 
     S._forward_prefill_chunk = _forward_prefill_chunk
     S._do_external_prefill = _do_external_prefill

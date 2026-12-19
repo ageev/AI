@@ -27,9 +27,9 @@ def check(name, ok, info=""):
         fails.append(name)
 
 
-def call(path, body=None, timeout=600):
+def call(path, body=None, timeout=600, headers=None):
     req = urllib.request.Request(URL + path, data=None if body is None else json.dumps(body).encode(),
-                                 headers={"content-type": "application/json"})
+                                 headers={"content-type": "application/json", **(headers or {})})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, dict(r.headers), json.loads(r.read())
@@ -37,12 +37,12 @@ def call(path, body=None, timeout=600):
         return e.code, dict(e.headers), json.loads(e.read() or b"{}")
 
 
-def chat(model, content, max_tokens=24, extra=None):
+def chat(model, content, max_tokens=24, extra=None, headers=None):
     body = {"model": model, "messages": [{"role": "user", "content": content}], "temperature": 0,
             "max_tokens": max_tokens, "logprobs": True, "top_logprobs": 5, "stream": False}
     if extra:
         body.update(extra)
-    return call("/v1/chat/completions", body)
+    return call("/v1/chat/completions", body, headers=headers)
 
 
 def sig(resp):
@@ -312,6 +312,57 @@ if data:
 f.unlink(missing_ok=True)
 s, _, _ = chat("tiny-capture", P, max_tokens=4, extra={"omlx_steer": {"tag": "think2", "positions": {"think_tokens": 0}}})
 check("bad positions rejected", s == 400, s)
+
+# -- packed prefill (oMLX 0.8.7) -----------------------------------------------------------
+# Concurrent long prompts share one packed prefill forward, which cannot steer per
+# row; steered requests are kept out of packs. Distinct prompts per row, so live
+# prefix sharing does not serialise them instead.
+def long_prompt(tag):
+    return f"{tag} {time.time_ns()}: " + " ".join(f"River {i} runs past town {i * 7 % 13}." for i in range(400))
+
+
+def batch_prompts(pairs):
+    out = {}
+    threads = [threading.Thread(target=lambda i=i, m=m, p=p: out.__setitem__(i, chat(m, p, max_tokens=8)))
+               for i, (m, p) in enumerate(pairs)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    return [out[i] for i in range(len(pairs))]
+
+
+def log_since(start):
+    with LOG.open() as f:
+        f.seek(start)
+        return f.read()
+
+
+mark = LOG.stat().st_size
+stock_pair = batch_prompts([(BASE, long_prompt("a")), (BASE, long_prompt("b"))])
+packed_stock = "Packed prefill forward" in log_since(mark)
+print(f"INFO stock pair packed: {packed_stock}")
+check("packed: stock pair answers", all(r[0] == 200 for r in stock_pair))
+# Every row fresh, so each has a whole prompt to prefill and could be packed.
+LP = long_prompt("steer")
+mark = LOG.stat().st_size
+mixed = batch_prompts([(BASE, long_prompt("c")), ("tiny-steer", LP), (BASE, long_prompt("d"))])
+text = log_since(mark)
+check("packed: mixed batch answers", all(r[0] == 200 for r in mixed), [r[0] for r in mixed])
+check("packed: no failed pack, packing stays on",
+      "Packed prefill disabled" not in text and "packed prefill of steered" not in text)
+for ln in text.splitlines():
+    if "Packed prefill forward" in ln:
+        print("INFO", ln.split("Packed prefill forward", 1)[1].strip())
+# No log-prob comparison with the request run alone: on these long prompts a row
+# inside a batch moves by 0.1-0.25 from its solo run, stock rows as much as
+# steered ones (prefill chunking under decode contention, batched decode), which
+# is as large as the random profile's effect. Per-row isolation is bit-exact in
+# test_model_hooks.py; here the pack must not fail and the row must be steered.
+check("packed: steered row is steered",
+      lps(mixed[1][2])[1].size and sig(mixed[1][2]) != sig(chat(BASE, LP, max_tokens=8, headers={"X-oMLX-Cache": "off"})[2]))
+if packed_stock:
+    mark = LOG.stat().st_size
+    batch_prompts([(BASE, long_prompt("e")), (BASE, long_prompt("f"))])
+    check("packed: stock pair still packs after a steered neighbour", "Packed prefill forward" in log_since(mark))
 
 # -- no engine reloads -----------------------------------------------------------------
 with LOG.open() as f:

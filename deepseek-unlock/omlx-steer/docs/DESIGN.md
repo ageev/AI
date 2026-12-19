@@ -85,7 +85,7 @@ VLM image hashes, so prefix cache, paged SSD cache, boundary snapshots and MTP
 priming sidecars are all keyed by it. Stock requests produce exactly the keys
 they produced before.
 
-## Hook points (DeepSeek-V4.1, oMLX 0.8.6rc2)
+## Hook points (DeepSeek-V4.1, oMLX 0.8.7)
 
 The residual is `hc_mult = 4` hyper-connection streams. Each writer produces
 one `[dim]` vector per token and `hc_post` adds `post_j * x` to stream `j`;
@@ -136,6 +136,34 @@ tokens are proposed, not which rows they belong to; the row scoping around
 From 0.8.6 an exact repeat of a prompt reuses its cached prefix, which is not
 bit-identical to a fresh prefill (stock and steered alike), so determinism is
 tested between two cache hits.
+
+oMLX 0.8.7 adds four paths:
+
+* Packed prefill (`LanguageModel._forward_packed`): concurrent prefill chunks
+  run as one sequence, and `_packed_block` calls `hc_post` without
+  `sum_ranks`, so per-row steering is impossible there. The `Request` hook
+  sets oMLX's own `packed_prefill_excluded` on steered requests, which keeps
+  them out of every pack (as head and as companion) and on the one-request
+  prefill path they took before; stock requests keep packing. The scheduler
+  wrapper still refuses a pack that holds a steered row.
+* Shared live prefixes between concurrent requests (`_publish_live_prefix`)
+  compare the cache keys of both requests from token 0
+  (`_common_key_prefix_len`), so the profile salt keeps stock and steered
+  prefixes apart, as it does in the stored cache.
+* DSpark draft stages take a fused kernel (`decode_fused.draft_block_nb`) from
+  inside `DSparkBlock.__call__`. The hooked copy replaces the whole call for
+  steered rows and runs the generic stage body (unchanged upstream), so a
+  steered draft is projected but does not get the fused speed-up; stock rows
+  call the upstream method.
+* Batched DSpark activation (`_forward_decode_batched(..., capture=True)`)
+  returns the target hidden too; the wrapper passes `capture` through. Its
+  hidden is taken before the steered layer entry, as in the per-row path.
+
+CED prefill now keeps the decoder context across chunks (exact tail) and can
+restore a deferred decoder replay from an SSD snapshot (`_restore_pending`):
+both run through the hooked `_forward` / `Block.__call__` of the same row. The
+1214 BOS-sink routing guard (`Gate._sink_penalty`) changes expert choice inside
+the MoE writer, not the writer boundary.
 
 ## Stream mode
 

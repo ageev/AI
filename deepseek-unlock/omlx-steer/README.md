@@ -12,7 +12,7 @@ instead ablates the directions from the residual streams before every steered
 layer reads them (directional ablation, Arditi et al. 2024); see
 [docs/DESIGN.md](docs/DESIGN.md).
 
-Status: works with oMLX 0.8.6rc2 (ported from 0.8.5 on 2026-12-14) and the DeepSeek-V4.1 model family
+Status: works with oMLX 0.8.7 (ported from 0.8.6rc2 on 2026-12-19) and the DeepSeek-V4.1 model family
 (1017 and 1214 checkpoints)
 (hyper-connections, Engram, DSpark MTP). Other architectures need an adapter, see
 [docs/PORTING.md](docs/PORTING.md).
@@ -91,19 +91,18 @@ with `omlx_steer` gets 400.
   repack: every tensor dequantised with `mx.dequantize` equals the release
   tensor decoded from its FP4 / FP8 / E8M0 storage.
 * `tests/` - model-level and server-level checks against the tiny checkpoint,
-  and `test_encoding_1214.py` for the prompt encoder below.
+  and `test_encoding_1214.py` for the stock prompt encoder below.
 
 ## DeepSeek-V4.1-Flash-1214 prompt encoding
 
-Not steering, but shipped with the same launcher: `omlx_steer/encoding_1214.py`
-renders V4.1 chats with the 1214 release's encoder (vendored unchanged in
-`omlx_steer/vendor/`) instead of oMLX's copy of the earlier V4.1 one, and hands
-the engine its token ids through oMLX's `TokenizedPrompt`. Template markers
-keep their ids while caller text that spells them (`<｜User｜>`, `</think>`,
-DSML tags) stays ordinary text; tool results may carry images; the current
-agent turn's reasoning survives its tool results. Plain chats render to the
-same text and ids as before. It has its own pins: a mismatch disables only
-this module, never steering. `OMLX_STEER_ENCODING=off` turns it off.
+From oMLX 0.8.7 the stock V4.1 processor renders with the 1214 release encoder
+and hands the engine its token ids (template markers keep their ids, caller
+text that spells them stays ordinary text). omlx-steer shipped its own copy of
+that encoder for 0.8.6rc2 and dropped it with the 0.8.7 port.
+`tests/test_encoding_1214.py` keeps checking the stock processor against the
+release encoder (vendored unchanged in `omlx_steer/vendor/`): the release's
+golden fixtures, control-token text in every role, current-turn reasoning
+across tool results, and randomised multi-turn conversations.
 
 See [docs/DESIGN.md](docs/DESIGN.md).
 

@@ -1,7 +1,7 @@
 """Greedy reference outputs of a live server, to prove a deployment changed nothing.
 
-    golden.py record  URL KEYFILE OUT.json [--model deepseek]
-    golden.py compare URL KEYFILE REF.json [--model deepseek] [--save RUN.json]
+    golden.py record  URL KEYFILE OUT.json [--model deepseek] [--no-cache]
+    golden.py compare URL KEYFILE REF.json [--model deepseek] [--no-cache] [--save RUN.json]
     golden.py diff A.json B.json
 
 Requests run one at a time (oMLX is not batch-invariant, so concurrent traffic
@@ -11,6 +11,9 @@ case gets a token-level line: the first generated token where the two runs
 part, and the largest log-prob difference on the common prefix. The same
 tokens with log-probs off in the last bits is batch / timing noise; a
 divergence after a near-tie (small top-2 margin) is as well.
+
+--no-cache sends ``X-oMLX-Cache: off`` (oMLX 0.8.7+): no prefix-cache reads or
+writes, so every case is a fresh prefill even when two servers share one cache.
 """
 import json
 import sys
@@ -54,11 +57,13 @@ def body(kind, text, model):
     return b
 
 
-def run(url, key, model):
+def run(url, key, model, no_cache=False):
     out = []
+    headers = {"content-type": "application/json", "authorization": f"Bearer {key}"}
+    if no_cache:
+        headers["X-oMLX-Cache"] = "off"
     for kind, text in CASES:
-        req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body(kind, text, model)).encode(),
-                                     {"content-type": "application/json", "authorization": f"Bearer {key}"})
+        req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body(kind, text, model)).encode(), headers)
         r = json.loads(urllib.request.urlopen(req, timeout=1800).read())
         c = r["choices"][0]
         for call in c["message"].get("tool_calls") or []:
@@ -107,7 +112,7 @@ def main():
     mode, url, keyfile, path = sys.argv[1:5]
     model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "deepseek"
     key = open(keyfile).read().strip()
-    res = run(url, key, model)
+    res = run(url, key, model, "--no-cache" in sys.argv)
     if mode == "record":
         json.dump(res, open(path, "w"))
         print(f"recorded {len(res)} cases to {path}")
