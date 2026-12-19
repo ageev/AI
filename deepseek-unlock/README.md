@@ -386,6 +386,10 @@ advice stands: if destructive tools are reachable, gate them outside the model.
 
 Greedy, no thinking, 768 tokens, 8 different prompts per measurement.
 
+On oMLX 0.8.7 (2026-12-19, 1 stream, 512 tokens, under live traffic) stock decodes at 60.4 tok/s and
+unlocked at 57.2 tok/s (about 95%), MTP acceptance 0.69 vs 0.68. 0.8.7 added a fused kernel for the
+draft stages; until the plugin steered drafts on that kernel too, unlocked ran at about 91%.
+
 ## Deploy, rollback, upgrades
 
 - The plugin lives outside the oMLX app bundle. `deploy/install.sh` changes exactly two

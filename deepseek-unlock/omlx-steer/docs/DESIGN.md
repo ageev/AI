@@ -97,7 +97,7 @@ projecting `x` before `hc_post` equals orthogonalising that writer's weights
 | attention (`wo_a` grouped + `wo_b`) | generic, fused decode, batched decode, MTP verify | `Block.sum_ranks` (1st call) |
 | MoE (shared + routed) | same four paths | `Block.sum_ranks` (2nd call) |
 | Engram value | `Engram.__call__` | copy with one inserted line |
-| DSpark stages 40-42 | `DSparkBlock.__call__` | copy with projections |
+| DSpark stages 40-42 | `DSparkBlock.__call__`, `decode_fused.draft_block_nb` | copies with projections |
 
 All four main-model paths pass both writer outputs through `blk.sum_ranks`
 (a no-op without tensor parallelism) right before they enter the streams.
@@ -151,10 +151,16 @@ oMLX 0.8.7 adds four paths:
   (`_common_key_prefix_len`), so the profile salt keeps stock and steered
   prefixes apart, as it does in the stored cache.
 * DSpark draft stages take a fused kernel (`decode_fused.draft_block_nb`) from
-  inside `DSparkBlock.__call__`. The hooked copy replaces the whole call for
-  steered rows and runs the generic stage body (unchanged upstream), so a
-  steered draft is projected but does not get the fused speed-up; stock rows
-  call the upstream method.
+  inside `DSparkBlock.__call__` once every request's context ring is full. The
+  hooked call keeps that branch: steered rows run a pinned copy of
+  `draft_block_nb` with the generic stage's projections at the same points
+  (streams in, attention output, MoE output, stage output); stock rows call
+  the upstream method. Without the copy a steered draft fell back to the
+  generic stage and unlocked decoded at about 91% of stock instead of 95%.
+  `tests/test_model_hooks.py` (15.) checks that both paths take the fused
+  kernel, that a mixed pass gives each row its own result, and that the copy
+  projects the same sites and steers in the same direction as the generic
+  stage.
 * Batched DSpark activation (`_forward_decode_batched(..., capture=True)`)
   returns the target hidden too; the wrapper passes `capture` through. Its
   hidden is taken before the steered layer entry, as in the per-row path.

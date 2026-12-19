@@ -15,7 +15,8 @@ Load options (pass the same ones to both runs):
 Forward paths exercised by every run (run_all): generic prefill (Block.__call__),
 fused decode of one row (decode_block), batched decode of two rows
 (decode_block_nb), MTP verify of one request (decode_block_verify) and of two
-requests together (decode_block_verify_nb).
+requests together (decode_block_verify_nb), and DSpark drafts of two requests
+in one pass with full context rings (draft_block_nb, oMLX 0.8.7).
 
 The second run compares against the baseline and checks:
   1. stock forwards with hooks installed are bit-identical to stock oMLX;
@@ -50,6 +51,11 @@ The second run compares against the baseline and checks:
      file of the wrong width fails the steered forward with ProfileError
      instead of steering; the right fingerprint steers as without one; the
      kernel refuses a direction whose width differs from the activations.
+ 15. DSpark drafts take the fused path (draft_block_nb); with a steered row it
+     runs the hooked copy: a mixed pass gives each row what a pass of two such
+     rows gives, steering changes the draft, and the fused copy matches the
+     generic stage with the same projections (writer and stream mode) within
+     the fused-vs-generic gap of stock drafts.
 """
 
 import json
@@ -120,6 +126,31 @@ def batched(toks, caches):
     return out[:, -1]
 
 
+# DSpark drafts: two requests whose context rings are full (window_size rows),
+# so the stages take decode_fused.draft_block_nb.
+_drng = np.random.default_rng(7)
+DRAFT_H = [mx.array(_drng.standard_normal((1, cfg.window_size + 5, cfg.dim * len(cfg.dspark_target_layer_ids)))
+                    .astype(np.float32)).astype(mx.bfloat16) for _ in range(2)]
+DRAFT_A = [mx.array([[42]]), mx.array([[43]])]
+
+
+def draft_hidden(profs=None):
+    """dspark_hidden_rows of both requests. profs: one profile per request
+    (the scheduler's cache mapping); None leaves it to the row scope."""
+    caches = [lm.make_mtp_cache() for _ in DRAFT_H]
+    token = None
+    if profs is not None:
+        from omlx_steer import rows as _R
+        token = _R.DRAFT_CACHES.set({id(item): p for cache, p in zip(caches, profs) for item in cache})
+    try:
+        out = lm.dspark_hidden_rows(DRAFT_H, DRAFT_A, caches)
+        mx.eval(out)
+    finally:
+        if token is not None:
+            _R.DRAFT_CACHES.reset(token)
+    return out
+
+
 def run_all():
     res = {}
     l1, c1 = prefill(P1)
@@ -144,6 +175,7 @@ def run_all():
         res["verify_rows"] = out
     else:
         print("SKIP verify_rows: the tiny model cannot verify these requests together")
+    res["draft"] = draft_hidden()
     return res
 
 
@@ -336,7 +368,8 @@ cur = [None]
 
 
 def note(layer, where, x):
-    d = stream.direction(layer)
+    # DSpark stages (fused drafts since oMLX 0.8.7) use the profile's stage directions
+    d = stream.direction(layer) if layer < cfg.n_layers else stream.mtp_direction(cfg.n_layers, layer - cfg.n_layers)
     if d is None:
         return
     f = x.astype(mx.float32).reshape(-1, cfg.dim)
@@ -390,6 +423,9 @@ for where in ("generic", "fused-attn", "fused-ffn"):
     missing = sorted(set(range(cfg.n_layers)) - {layer for layer, w in reads if w == where})
     check(f"stream: {where} reads seen on every layer", not missing, f"missing {missing}" if missing else "")
 check("stream: final norm input seen", (cfg.n_layers - 1, "final") in reads)
+if stream.mtp_direction(cfg.n_layers, 0) is not None:
+    missing = sorted(set(range(cfg.n_layers, n_total)) - {layer for layer, w in reads if w == "fused-attn"})
+    check("stream: fused draft reads seen on every DSpark stage", not missing, f"missing {missing}" if missing else "")
 if (cfg.n_layers - 1, "final") in reads:
     print("  worst per site:", {w: f"{max(v for (layer, s), v in reads.items() if s == w):.2g}"
                                 for w in sorted({s for _, s in reads})})
@@ -571,6 +607,90 @@ r4 = _reference(h4, ds2, [1.0, 1.0])
 kd4 = float(mx.max(mx.abs(k4.astype(mx.float32) - r4.astype(mx.float32))))
 tol4 = 2.0 ** -7 * float(mx.max(mx.abs(r4.astype(mx.float32))))
 check("kernel per-row grouping on [B, R, hc, D] streams", kd4 <= tol4, f"max|d|={kd4:.3g}")
+
+# 15. DSpark drafts: the fused path and its hooked copy
+fused_calls = []
+orig_wabq = DF.window_attention_bq
+
+
+def wabq_spy(*args, **kwargs):
+    fused_calls.append(1)
+    return orig_wabq(*args, **kwargs)
+
+
+def generic_stages(fn):
+    """fn() with every DSpark stage on the generic path (upstream's fallback)."""
+    saved = [getattr(st, "_fused_decode_ok", None) for st in lm.mtp]
+    for st in lm.mtp:
+        object.__setattr__(st, "_fused_decode_ok", False)
+    try:
+        return fn()
+    finally:
+        for st, ok in zip(lm.mtp, saved):
+            object.__setattr__(st, "_fused_decode_ok", ok)
+
+
+def gap(a, b):
+    return float(mx.max(mx.abs(a.astype(mx.float32) - b.astype(mx.float32))))
+
+
+DF.window_attention_bq = wabq_spy
+try:
+    stock_d = draft_hidden((None, None))
+    n_stock = len(fused_calls)
+    steer_d = draft_hidden((steer, steer))
+    n_steer = len(fused_calls) - n_stock
+finally:
+    DF.window_attention_bq = orig_wabq
+check("drafts: stock takes draft_block_nb", n_stock == cfg.n_mtp_layers, f"{n_stock} fused stage calls")
+check("drafts: steered takes the fused copy", n_steer == cfg.n_mtp_layers, f"{n_steer} fused stage calls")
+same("drafts: stock pass with hooks == stock", stock_d, base["draft"])
+mixed_d = draft_hidden((steer, None))
+same("drafts: mixed, stock row == stock pair", mixed_d[1], stock_d[1])
+same("drafts: mixed, steered row == steered pair", mixed_d[0], steer_d[0])
+check("drafts: steering changes the draft", gap(steer_d[0], stock_d[0]) > 0, f"max|d|={gap(steer_d[0], stock_d[0]):.3g}")
+# The fused and generic stages differ in rounding (FP8 activations), which a
+# random tiny model amplifies, so the copy is compared by its steering effect:
+# the same projection sites (count of projecting calls per stage) and the same
+# change against stock (cosine of the two deltas).
+stock_g = generic_stages(lambda: draft_hidden((None, None)))
+
+
+def projecting(fn):
+    sites = []
+
+    def spy(y, dirs, alphas, impl="kernel"):
+        if any(d is not None and a != 0.0 for d, a in zip(dirs, alphas)):
+            sites.append(tuple(y.shape[1:]) if y.ndim > 2 else ("rows", y.shape[-1]))
+        return orig_project(y, dirs, alphas, impl=impl)
+
+    A.project = spy
+    try:
+        return fn(), sites
+    finally:
+        A.project = orig_project
+
+
+def cos(a, b):
+    a, b = a.astype(mx.float32).reshape(-1), b.astype(mx.float32).reshape(-1)
+    return float(mx.sum(a * b) / mx.maximum(mx.sqrt(mx.sum(a * a) * mx.sum(b * b)), 1e-12))
+
+
+deltas = {}
+for name, prof in (("writer", steer), ("stream", stream)):
+    fz, f_sites = projecting(lambda: draft_hidden((prof, prof)))
+    gz, g_sites = projecting(lambda: generic_stages(lambda: draft_hidden((prof, prof))))
+    check(f"drafts: {name} fused copy projects as many sites as the generic stage",
+          len(f_sites) == len(g_sites) > 0, f"{len(f_sites)} vs {len(g_sites)}")
+    deltas[name] = (fz - stock_d, gz - stock_g)
+# Calibration: the same mode on both paths must agree far better than the two
+# modes do with each other (different projection sites, same directions).
+for name, other in (("writer", "stream"), ("stream", "writer")):
+    c_same = cos(deltas[name][0], deltas[name][1])
+    c_cross = cos(deltas[name][0], deltas[other][1])
+    print(f"  drafts {name}: cos fused/generic {c_same:.3f}, vs generic {other} {c_cross:.3f}")
+    check(f"drafts: {name} fused copy steers like the generic stage",
+          c_same > 0.8 and c_same > c_cross + 0.1, f"cos {c_same:.3f} vs {other} {c_cross:.3f}")
 
 # 14. fail-closed model check
 from omlx_steer.profiles import ProfileError  # noqa: E402

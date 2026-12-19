@@ -6,7 +6,8 @@
   "decode_block": "c36fdaaf381d42a9c7084663d74a3e8795fcd8c04775a72a489e6a601889638a",
   "decode_block_nb": "7e72087478f5f23d98ed6528c116d51a006eb837e5d53a85649575a11d2a2913",
   "decode_block_verify": "48e2284667cd3515361a7e6201b94e838f5e7a127962d635e1c34140a906eaef",
-  "decode_block_verify_nb": "8f8687fe797e820ad685728f841af0c292c4d584d9f467b91225e947eae6ecc9"
+  "decode_block_verify_nb": "8f8687fe797e820ad685728f841af0c292c4d584d9f467b91225e947eae6ecc9",
+  "draft_block_nb": "ee91d3239725a6142b9b187d42ec2876c1d485778944d908ee5796557cb202cd"
  },
  "omlx.patches.deepseek_v41.dspark": {
   "DSparkBlock.__call__": "f3c09a846ed5d201954c2bf25f033be967ed0228c625fe783fe70e4a583ac0b1",

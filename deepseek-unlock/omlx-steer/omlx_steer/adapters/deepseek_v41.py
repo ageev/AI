@@ -13,7 +13,8 @@ Hook points (oMLX 0.8.7, ``omlx/patches/deepseek_v41``):
   * ``Engram.__call__`` - adds ``gate_s * value`` to each stream; ``value`` is
     projected (copy of the upstream body with one inserted line).
   * ``DSparkBlock.__call__`` - the three draft (MTP) stages call ``hc_post``
-    directly; copy of the upstream body with projections inserted.
+    directly; copy of the upstream body with projections inserted, and of its
+    fused branch ``decode_fused.draft_block_nb`` (oMLX 0.8.7) likewise.
   * ``LanguageModel._forward`` / ``_forward_decode_batched`` /
     ``_forward_verify_batched`` and ``DeepseekV41Cache.extract`` - track which
     batch row the current tensors belong to.
@@ -96,6 +97,7 @@ PINNED = {
         "decode_block_nb",
         "decode_block_verify",
         "decode_block_verify_nb",
+        "draft_block_nb",
     ],
     "omlx.patches.deepseek_v41.engram": ["Engram.__call__"],
     "omlx.patches.deepseek_v41.dspark": ["DSparkBlock.__call__", "proposal_hidden"],
@@ -382,7 +384,15 @@ def install(modules) -> None:
 
         # Upstream DSparkBlock.__call__ with the writer outputs projected (writer
         # mode) or the streams ablated (stream mode); proj returns its input
-        # unchanged where no row projects.
+        # unchanged where no row projects. Its fused branch (draft_block_nb,
+        # oMLX 0.8.7) runs the hooked copy below.
+        items = cache if isinstance(cache, list) else [cache]
+        if (
+            h.shape[0] * h.shape[1] <= fused.MAX_BATCH
+            and all(item.keys is not None and item.keys.shape[2] == c.window_size for item in items)
+            and fused.supported(self, c)
+        ):
+            return _draft_block_nb(self, h, pre, items, c, proj)
         h = proj(h, "in")
         ap, ao, ac = hc_mixes(h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config)
         h = hc_post(proj(self.attn(self.attn_norm(hc_pre(h, pre)), cache), "attn"), h, ao, ac)
@@ -391,6 +401,38 @@ def install(modules) -> None:
         return proj(h, "out"), fp
 
     DSparkBlock.__call__ = dspark_call
+
+    def _draft_block_nb(blk, h, pre, items, c, proj):
+        """decode_fused.draft_block_nb (pinned) with the same projections as the
+        generic stage: streams in, attention output ``a``, MoE output ``f``, and
+        the stage output. Rows are request-major ([B, R] flattened), so one
+        direction per request covers its R block rows."""
+        h = proj(h, "in")
+        b_n, r_n = h.shape[0], h.shape[1]
+        t_n = b_n * r_n
+        hc, dim, w = c.hc_mult, c.dim, c.window_size
+        att = blk.attn
+        hf = h.reshape(t_n, hc * dim)
+        coef_a, x, xq, _ = fused.mix_nb(blk, "attn", c, hf, pre.reshape(t_n, hc))
+        ap, ao, ac = coef_a[:, :hc], coef_a[:, hc:2 * hc], coef_a[:, 2 * hc:]
+        mma = fused.DM.use_mma(t_n)
+        qa, kv_in = fused.gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mma)
+        cos, sin = fused._cos_sin_nb(c, False, [item.offset + j for item in items for j in range(r_n)])
+        _, qrq, packed = fused.attn_mid_nb(att, qa, kv_in, cos, sin, c)
+        q = fused.wqb_rope_nb(att, qrq, cos, sin, c, mma)
+        block = packed.reshape(b_n, r_n, -1)
+        win = mx.concatenate(
+            [part for b, item in enumerate(items) for part in (fused.pack_activation(item.keys[0, 0]), block[b])]
+        )
+        span = w + r_n
+        oq = fused.window_attention_bq(att, q, win, None, {}, cos, sin, c,
+                                       win_offs=[b * span for b in range(b_n) for _ in range(r_n)], window=span)
+        a = proj(fused.gemv_fp8_nb(fused.woa_nb(att, oq, c, mma), att.wo_b, mma=mma)[0], "attn")
+        coef_f, x2, _, h2 = fused.mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
+        fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
+        f = proj(fused.DM.fused_decode_moe_nb(blk.ffn, x2, c, mma=mma)[0], "ffn")
+        h3 = fused.hc_post_nb(f, h2, fo, fc, c)
+        return proj(h3.reshape(b_n, r_n, hc, dim), "out"), fp.reshape(b_n, r_n, hc)
 
     # -- row tracking -----------------------------------------------------------
     Cache = cache_mod.DeepseekV41Cache
