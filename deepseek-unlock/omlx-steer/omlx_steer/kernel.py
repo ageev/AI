@@ -102,6 +102,10 @@ def project(y, dirs, alphas, impl="kernel"):
     if impl == "mlx":
         return _reference(y.reshape(n, -1, width), dirs, alphas).reshape(shape)
     rows = y.size // width
+    if rows % n:
+        # Each group must own whole rows; anything else would steer a row with
+        # its neighbour's directions.
+        raise ValueError(f"{rows} activation rows do not split into {n} groups")
     per_row = rows // n
     r = _stack(dirs, n)
     alpha = mx.array(alphas, mx.float32)

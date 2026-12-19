@@ -16,7 +16,7 @@ Forward paths exercised by every run (run_all): generic prefill (Block.__call__)
 fused decode of one row (decode_block), batched decode of two rows
 (decode_block_nb), MTP verify of one request (decode_block_verify) and of two
 requests together (decode_block_verify_nb), and DSpark drafts of two requests
-in one pass with full context rings (draft_block_nb, oMLX 0.8.7).
+in one pass with full context rings (draft_block_nb).
 
 The second run compares against the baseline and checks:
   1. stock forwards with hooks installed are bit-identical to stock oMLX;
@@ -368,7 +368,7 @@ cur = [None]
 
 
 def note(layer, where, x):
-    # DSpark stages (fused drafts since oMLX 0.8.7) use the profile's stage directions
+    # DSpark stages (fused drafts) use the profile's stage directions
     d = stream.direction(layer) if layer < cfg.n_layers else stream.mtp_direction(cfg.n_layers, layer - cfg.n_layers)
     if d is None:
         return

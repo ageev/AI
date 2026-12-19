@@ -23,6 +23,7 @@ PINNED = {
         "Scheduler._forward_prefill_chunk",
         "Scheduler._do_external_prefill",
         "Scheduler._forward_packed_prefill",
+        "Scheduler._plan_prefill_rows",
         "Scheduler._insert_prefilled_request",
         "Scheduler._schedule_waiting",
         "_patched_ppb_prompt",
@@ -44,9 +45,9 @@ def patch_request(mod) -> None:
         object.__setattr__(self, "_omlx_steer", profile)
         if profile is not None:
             R.note_request(self.request_id, profile)
-            # A packed prefill (V4.1 since oMLX 0.8.7) runs several requests as
-            # one sequence without Block.sum_ranks, so it cannot steer per row:
-            # steered requests prefill alone, as they did before packing existed.
+            # A packed prefill runs several requests as one sequence without
+            # Block.sum_ranks, so it cannot steer per row: steered requests
+            # prefill alone (Scheduler._plan_prefill_rows reads the flag).
             self.packed_prefill_excluded = True
             if profile.capture is not None:
                 self.skip_cache_store = True  # probe KV must not enter the shared cache

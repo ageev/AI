@@ -24,7 +24,7 @@ __version__ = "0.1.0"
 logger = logging.getLogger("omlx_steer")
 
 SUPPORTED_OMLX = ("0.8.7",)
-PINS_FILE = Path(os.environ.get("OMLX_STEER_PINS") or Path(__file__).with_name("pins.json"))
+PINS_FILE = Path(__file__).with_name("pins.json")
 
 
 def _resolve_attr(module, qualname):
@@ -65,7 +65,6 @@ class State:
             self.reason = "model code not loaded yet"
             return False
         return True
-
 
     def status(self) -> dict:
         from . import rows

@@ -57,11 +57,6 @@ def note_request(request_id: str, profile) -> None:
             _by_request.popitem(last=False)
 
 
-def request_profile(request_id: str):
-    with _lock:
-        return _by_request.get(request_id)
-
-
 def bind_uid(model, request_id: str, uid: int) -> None:
     with _lock:
         profile = _by_request.get(request_id)
@@ -86,20 +81,9 @@ def unbind_model(model) -> None:
             del _by_uid[key]
 
 
-def forget_request(request_id: str) -> None:
-    with _lock:
-        _by_request.pop(request_id, None)
-
-
 def profiles_for_uids(model, uids: Sequence[int]) -> tuple:
     with _lock:
         return tuple(_by_uid.get((id(model), int(u))) for u in uids)
-
-
-def any_steered_uid(model) -> bool:
-    mid = id(model)
-    with _lock:
-        return any(k[0] == mid for k in _by_uid)
 
 
 @contextlib.contextmanager

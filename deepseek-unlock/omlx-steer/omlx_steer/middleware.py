@@ -15,6 +15,12 @@
   would otherwise silently serve the stock model under the alias name).
 * ``GET /v1/models`` lists the aliases; ``GET /v1/models/{alias}`` answers
   with the base model's entry under the alias id.
+* Answers the plugin gives itself pass oMLX's own authentication first:
+  ``GET /v1/omlx-steer/status`` that of ``GET /v1/models/status`` (management
+  key), an error for an alias that of ``GET /v1/models`` (inference key). The
+  request's headers go to that endpoint unchanged and anything but 200 is
+  returned as oMLX answered it, so the plugin follows oMLX's key settings
+  (sub keys, unauthenticated inference, loopback without a key).
 """
 
 from __future__ import annotations
@@ -35,6 +41,8 @@ _POST_PATHS = (
     "/v1/responses",
 )
 _MODEL_PREFIX = "/v1/models/"
+_AUTH_MANAGEMENT = "/v1/models/status"
+_AUTH_INFERENCE = "/v1/models"
 
 
 class SteerMiddleware:
@@ -52,10 +60,36 @@ class SteerMiddleware:
         if method == "GET" and path.startswith(_MODEL_PREFIX):
             return await self._model(scope, receive, send, unquote(path[len(_MODEL_PREFIX):]))
         if method == "GET" and path == "/v1/omlx-steer/status":
+            denied = await self._probe(scope, _AUTH_MANAGEMENT)
+            if denied:
+                return await _send_all(send, denied)
             return await _json(send, 200, self.state.status())
         if method == "POST" and path in _POST_PATHS:
             return await self._post(scope, receive, send)
         return await self.app(scope, receive, send)
+
+    async def _probe(self, scope, path):
+        """oMLX's answer to GET ``path`` with this request's headers: None if it
+        is 200 (the caller may see the plugin's own answer), else its messages."""
+        probe = dict(scope, method="GET", path=path, raw_path=path.encode(), query_string=b"")
+        sent, messages = [], [{"type": "http.request", "body": b"", "more_body": False}]
+
+        async def receive():
+            return messages.pop(0) if messages else {"type": "http.disconnect"}
+
+        async def capture(message):
+            sent.append(message)
+
+        await self.app(probe, receive, capture)
+        status = next((m.get("status") for m in sent if m["type"] == "http.response.start"), 500)
+        return None if status == 200 else sent
+
+    async def _error(self, scope, send, status, detail):
+        """An error of the plugin's own, to an authenticated caller only."""
+        denied = await self._probe(scope, _AUTH_INFERENCE)
+        if denied:
+            return await _send_all(send, denied)
+        return await _error(send, status, detail)
 
     # -- POST -------------------------------------------------------------
     async def _post(self, scope, receive, send):
@@ -80,19 +114,19 @@ class SteerMiddleware:
         aliases = store.aliases() if isinstance(model, str) else {}
         if model not in aliases:
             if override is not None:
-                return await _error(send, 400, "omlx_steer is only accepted for steering models")
+                return await self._error(scope, send, 400, "omlx_steer is only accepted for steering models")
             return await self.app(scope, replay, send)
         raw = aliases[model]
         if not self.state.ready(raw.get("model_type")):
-            return await _error(send, 503, f"steering model '{model}' is not available: {self.state.reason}")
+            return await self._error(scope, send, 503, f"steering model '{model}' is not available: {self.state.reason}")
         try:
             profile = store.resolve(model, override)
         except (ProfileError, OSError, ValueError) as exc:
-            return await _error(send, 400, f"steering profile error: {exc}")
+            return await self._error(scope, send, 400, f"steering profile error: {exc}")
         info = R.models.get(raw.get("model_type"))
         err = profile.model_error(**info) if info else None
         if err:
-            return await _error(send, 503, f"steering model '{model}' does not fit the loaded model: {err}")
+            return await self._error(scope, send, 503, f"steering model '{model}' does not fit the loaded model: {err}")
         data["model"] = raw["base_model"]
         new_body = json.dumps(data).encode()
         headers = [(k, v) for k, v in scope["headers"] if k.lower() != b"content-length"]
@@ -132,7 +166,7 @@ class SteerMiddleware:
         if raw is None or not raw.get("listed", True):
             return await self.app(scope, receive, send)
         if not self.state.ready(raw.get("model_type")):
-            return await _error(send, 503, f"steering model '{model}' is not available: {self.state.reason}")
+            return await self._error(scope, send, 503, f"steering model '{model}' is not available: {self.state.reason}")
         path = _MODEL_PREFIX + raw["base_model"]
         scope = dict(scope, path=path, raw_path=quote(path).encode())
         start, parts = {}, []
@@ -193,6 +227,11 @@ def _replay(messages, receive=None):
         return {"type": "http.disconnect"}
 
     return _receive
+
+
+async def _send_all(send, messages):
+    for message in messages:
+        await send(message)
 
 
 async def _error(send, status, detail):

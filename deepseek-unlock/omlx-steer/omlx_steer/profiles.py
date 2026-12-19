@@ -443,7 +443,3 @@ class ProfileStore:
                 raise ProfileError("invalid capture tag")
             out["tag"] = str(tag)
         return out
-
-    def base_model(self, alias: str) -> str | None:
-        raw = self.aliases().get(alias)
-        return None if raw is None else raw.get("base_model")

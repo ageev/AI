@@ -14,7 +14,7 @@ Hook points (oMLX 0.8.7, ``omlx/patches/deepseek_v41``):
     projected (copy of the upstream body with one inserted line).
   * ``DSparkBlock.__call__`` - the three draft (MTP) stages call ``hc_post``
     directly; copy of the upstream body with projections inserted, and of its
-    fused branch ``decode_fused.draft_block_nb`` (oMLX 0.8.7) likewise.
+    fused branch ``decode_fused.draft_block_nb`` likewise.
   * ``LanguageModel._forward`` / ``_forward_decode_batched`` /
     ``_forward_verify_batched`` and ``DeepseekV41Cache.extract`` - track which
     batch row the current tensors belong to.
@@ -57,7 +57,7 @@ Not covered: the DSpark target hidden that the main model hands to the
 drafts is captured before the target layers' entry projection; it only
 affects draft acceptance, never the verified tokens.
 
-Packed prefill (``LanguageModel._forward_packed``, oMLX 0.8.7) bypasses
+Packed prefill (``LanguageModel._forward_packed``) bypasses
 ``sum_ranks``; steered requests are kept out of packs by the scheduler
 integration (``Request.packed_prefill_excluded``).
 """
@@ -270,10 +270,9 @@ def install(modules) -> None:
     engram_mod = modules["omlx.patches.deepseek_v41.engram"]
     dspark_mod = modules["omlx.patches.deepseek_v41.dspark"]
     cache_mod = modules["omlx.patches.deepseek_v41.cache"]
-    try:
-        from omlx.patches.mlx_lm_mtp.batch_generator import _MtpStepFallback
-    except Exception:  # pragma: no cover - MTP package missing
-        _MtpStepFallback = RuntimeError
+    # Raised for a forward whose mixed rows cannot be matched to requests: the
+    # MTP step falls back to the standard step instead of steering the wrong row.
+    from omlx.patches.mlx_lm_mtp.batch_generator import _MtpStepFallback
 
     Block = language.Block
     LanguageModel = language.LanguageModel
@@ -384,8 +383,8 @@ def install(modules) -> None:
 
         # Upstream DSparkBlock.__call__ with the writer outputs projected (writer
         # mode) or the streams ablated (stream mode); proj returns its input
-        # unchanged where no row projects. Its fused branch (draft_block_nb,
-        # oMLX 0.8.7) runs the hooked copy below.
+        # unchanged where no row projects. Its fused branch (draft_block_nb)
+        # runs the hooked copy below.
         items = cache if isinstance(cache, list) else [cache]
         if (
             h.shape[0] * h.shape[1] <= fused.MAX_BATCH
@@ -538,10 +537,8 @@ def install(modules) -> None:
 
 
 def _make_engram_call(engram_mod):
-    """Engram.__call__ of oMLX 0.8.5 to 0.8.7 (unchanged) with ``value`` passed through ``proj``."""
+    """Engram.__call__ (pinned) with ``value`` passed through ``proj``."""
     import math
-
-    import numpy as np
 
     _project_each = engram_mod._project_each
     dedupe_tuple_ids = engram_mod.dedupe_tuple_ids
@@ -615,8 +612,6 @@ def _dump_support(spec, target: Path, d: _Dump):
         tag = spec.get("support")
         d.support = False
         if tag:
-            import numpy as np
-
             ref = target.with_name(f"{tag}.npz")
             if ref.exists():
                 with np.load(ref) as z:
@@ -627,8 +622,6 @@ def _dump_support(spec, target: Path, d: _Dump):
 
 
 def _dump_logprobs(dumps, input_ids, out, vocab: int, start) -> None:
-    import numpy as np
-
     phase = R.PHASE.get()
     logits = out[0] if isinstance(out, tuple) else out
     if phase not in ("prefill", "decode") or logits is None or logits.ndim != 3 or logits.shape[-1] != vocab:
@@ -689,8 +682,6 @@ def _dump_logprobs(dumps, input_ids, out, vocab: int, start) -> None:
 
 def _dump_record(target: Path) -> dict:
     """The closed dump for ``target`` as capture-record arrays (lp_*), or {}."""
-    import numpy as np
-
     d = _DUMPS.get(str(target))
     if d is None or not d.closed:
         return {}
@@ -729,8 +720,6 @@ class _Think:
 
 def _accepted(ids, logits_row) -> int:
     """Leading drafts (ids[1:]) the target's greedy argmax accepts."""
-    import numpy as np
-
     if len(ids) < 2 or logits_row is None:
         return 0
     am = np.asarray(mx.argmax(logits_row[: len(ids) - 1], axis=-1)).astype(np.int64)
@@ -741,8 +730,6 @@ def _accepted(ids, logits_row) -> int:
 
 
 def _think_capture(st: _Forward, input_ids, out, vocab: int) -> None:
-    import numpy as np
-
     if R.PHASE.get() != "decode":
         return
     logits = out[0] if isinstance(out, tuple) else out

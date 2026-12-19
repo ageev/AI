@@ -8,6 +8,8 @@ Pure Python, no MLX: runs launch.py in a subprocess against stub ``omlx_steer``,
   * install() raises after adding hooks -> hooks removed, omlx.cli runs, aliases 503
   * install() succeeds                  -> no guard, omlx.cli runs
 In every case the stock model passes through untouched (request body replayed).
+The guard's own answers need the key oMLX asks for (the stub's auth endpoints
+answer 401 without an authorization header).
 """
 
 import json
@@ -38,11 +40,18 @@ import omlx.server as server
 
 async def downstream(scope, receive, send):
     message = await receive()
+    if scope["path"] in ("/v1/models", "/v1/models/status") and not dict(scope["headers"]).get(b"authorization"):
+        await send({"type": "http.response.start", "status": 401, "headers": []})
+        await send({"type": "http.response.body", "body": b"API key required", "more_body": False})
+        return
     await send({"type": "http.response.start", "status": 200, "headers": []})
     await send({"type": "http.response.body", "body": message.get("body", b""), "more_body": False})
 
 
-def call(app, method, path, body=b""):
+KEY = [(b"authorization", b"Bearer k")]
+
+
+def call(app, method, path, body=b"", headers=KEY):
     out = []
 
     async def receive():
@@ -51,7 +60,7 @@ def call(app, method, path, body=b""):
     async def send(message):
         out.append(message)
 
-    asyncio.run(app({"type": "http", "method": method, "path": path, "headers": []}, receive, send))
+    asyncio.run(app({"type": "http", "method": method, "path": path, "headers": list(headers)}, receive, send))
     return out[0]["status"], b"".join(m.get("body", b"") for m in out[1:]).decode()
 
 
@@ -68,6 +77,8 @@ result = {
     "alias": call(app, "POST", "/v1/chat/completions", alias),
     "alias_model": call(app, "GET", "/v1/models/deepseek-unlocked"),
     "status": call(app, "GET", "/v1/omlx-steer/status"),
+    "status_nokey": call(app, "GET", "/v1/omlx-steer/status", headers=[]),
+    "alias_nokey": call(app, "POST", "/v1/chat/completions", alias, headers=[]),
 }
 with open(os.environ["STUB_OUT"], "w") as f:
     json.dump(result, f)
@@ -133,6 +144,8 @@ for case, plugin in PLUGINS.items():
         check(f"{case}: alias model lookup answers 503", res["alias_model"][0] == 503, res["alias_model"])
         check(f"{case}: status answers 503 with the reason", res["status"][0] == 503 and "launch" in res["status"][1],
               res["status"])
+        check(f"{case}: status without a key gets oMLX's 401", res["status_nokey"][0] == 401, res["status_nokey"])
+        check(f"{case}: alias without a key gets oMLX's 401", res["alias_nokey"][0] == 401, res["alias_nokey"])
 
 print("RESULT", "OK" if not fails else f"FAILED {fails}")
 sys.exit(1 if fails else 0)

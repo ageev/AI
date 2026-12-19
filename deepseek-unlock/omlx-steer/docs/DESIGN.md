@@ -70,8 +70,8 @@ A forward's rows come from a scope listing one profile (or `None`) per row.
 * A mixed scope whose length does not match the forward's rows raises
   `_MtpStepFallback`, so the MTP step falls back to the standard step; it
   never silently runs stock. DSpark drafts of shared draft jobs are matched to
-  their request through the request's own draft cache; since oMLX 0.8.4 several
-  requests draft in one pass and each row is matched through its own cache.
+  their request through the request's own draft cache; when several requests
+  draft in one pass, each row is matched through its own cache.
 
 oMLX itself is not batch-invariant (a request alone and in a batch can differ
 slightly), so isolation is defined against a batch of the same composition.
@@ -119,33 +119,25 @@ hooked `Engram.__call__` is unchanged. `tests/test_model_hooks.py --ced
 --engram-ssd` checks stock bit-identity and that every writer of every layer is
 projected in these modes.
 
-oMLX 0.8.5 adds M5 tensor-unit (NAX) kernels (`decode_nax.py`) for the
-projections, MoE shared expert, sparse attention and LM head inside the fused
-decode and verify paths. They replace matmuls inside a writer, not the writer
-boundary, so both outputs still pass through `sum_ranks`. `Engram.__call__`
-gained a `verify` flag (MTP verify blocks of one request project row by row);
-the hooked copy follows it.
+Other paths and how they relate to the hooks:
 
-oMLX 0.8.6rc2 changes three fused-decode functions for oQh (trellis-coded)
-checkpoints only: `_qa_kv_nb` / `_q_nb` / `_out_nb` / `_ffn_nb` choose between
-the affine path and the trellis one, and both results still go through
-`sum_ranks`. The DSpark depth controller (`_next_draft_depth`,
-`ConfidenceCut`) and the batched pre-draft condition change how many draft
-tokens are proposed, not which rows they belong to; the row scoping around
-`_dspark_draft_jobs` and `_advance_group` wraps whole calls and is unchanged.
-From 0.8.6 an exact repeat of a prompt reuses its cached prefix, which is not
-bit-identical to a fresh prefill (stock and steered alike), so determinism is
-tested between two cache hits.
-
-oMLX 0.8.7 adds four paths:
-
+* M5 tensor-unit (NAX) kernels (`decode_nax.py`) and the oQh trellis
+  variants (`_qa_kv_nb`, `_q_nb`, `_out_nb`, `_ffn_nb`) replace matmuls
+  inside a writer, not the writer boundary: both outputs still pass through
+  `sum_ranks`.
+* `Engram.__call__` takes a `verify` flag (MTP verify blocks of one request
+  project row by row); the hooked copy follows it.
+* The DSpark depth controller (`_next_draft_depth`, `ConfidenceCut`) changes
+  how many draft tokens are proposed, not which rows they belong to; the row
+  scoping around `_dspark_draft_jobs` and `_advance_group` wraps whole calls.
 * Packed prefill (`LanguageModel._forward_packed`): concurrent prefill chunks
   run as one sequence, and `_packed_block` calls `hc_post` without
   `sum_ranks`, so per-row steering is impossible there. The `Request` hook
-  sets oMLX's own `packed_prefill_excluded` on steered requests, which keeps
-  them out of every pack (as head and as companion) and on the one-request
-  prefill path they took before; stock requests keep packing. The scheduler
-  wrapper still refuses a pack that holds a steered row.
+  sets oMLX's own `packed_prefill_excluded` on steered requests, which
+  `Scheduler._plan_prefill_rows` (pinned) reads to keep them out of every
+  pack, as head and as companion; they take the one-request prefill path and
+  stock requests keep packing. The scheduler wrapper still refuses a pack
+  that holds a steered row.
 * Shared live prefixes between concurrent requests (`_publish_live_prefix`)
   compare the cache keys of both requests from token 0
   (`_common_key_prefix_len`), so the profile salt keeps stock and steered
@@ -155,21 +147,22 @@ oMLX 0.8.7 adds four paths:
   hooked call keeps that branch: steered rows run a pinned copy of
   `draft_block_nb` with the generic stage's projections at the same points
   (streams in, attention output, MoE output, stage output); stock rows call
-  the upstream method. Without the copy a steered draft fell back to the
-  generic stage and unlocked decoded at about 91% of stock instead of 95%.
-  `tests/test_model_hooks.py` (15.) checks that both paths take the fused
-  kernel, that a mixed pass gives each row its own result, and that the copy
-  projects the same sites and steers in the same direction as the generic
-  stage.
+  the upstream method. On the generic stage instead, unlocked decoded at about
+  91% of stock rather than 95%. `tests/test_model_hooks.py` (15.) checks that
+  both paths take the fused kernel, that a mixed pass gives each row its own
+  result, and that the copy projects the same sites and steers in the same
+  direction as the generic stage.
 * Batched DSpark activation (`_forward_decode_batched(..., capture=True)`)
   returns the target hidden too; the wrapper passes `capture` through. Its
   hidden is taken before the steered layer entry, as in the per-row path.
-
-CED prefill now keeps the decoder context across chunks (exact tail) and can
-restore a deferred decoder replay from an SSD snapshot (`_restore_pending`):
-both run through the hooked `_forward` / `Block.__call__` of the same row. The
-1214 BOS-sink routing guard (`Gate._sink_penalty`) changes expert choice inside
-the MoE writer, not the writer boundary.
+* CED prefill keeps the decoder context across chunks (exact tail) and can
+  restore a deferred decoder replay from an SSD snapshot (`_restore_pending`):
+  both run through the hooked `_forward` / `Block.__call__` of the same row.
+* The 1214 BOS-sink routing guard (`Gate._sink_penalty`) changes expert choice
+  inside the MoE writer, not the writer boundary.
+* An exact repeat of a prompt reuses its cached prefix, which is not
+  bit-identical to a fresh prefill (stock and steered alike), so determinism
+  is tested between two cache hits.
 
 ## Stream mode
 
@@ -214,9 +207,23 @@ bf16 leaves about 1e-4).
 ## Fail-closed upstream drift
 
 `pins.json` holds the sha256 of the source of every upstream function the
-hooks rely on. A module is patched only if all its pins match; any mismatch
-keeps the stock path and makes every steering alias answer 503 (oMLX's
-`model_fallback` would otherwise serve the stock model under the alias name).
+hooks rely on, and `SUPPORTED_OMLX` the one oMLX version they were reviewed
+for. A module is patched only on that version and only if all its pins
+match; any mismatch keeps the stock path and makes every steering alias
+answer 503 (oMLX's `model_fallback` would otherwise serve the stock model
+under the alias name). `deploy/launch.py` starts stock oMLX with the same
+503 guard if the plugin cannot even be imported.
+
+## Authentication
+
+The plugin's own answers (`GET /v1/omlx-steer/status`, and the 400 / 503
+errors of an alias) are given only to a caller that oMLX would let through:
+the middleware first sends the request's headers to `GET /v1/models/status`
+(management key) for the status, or `GET /v1/models` (inference key) for an
+error, and returns oMLX's answer unchanged if it is not 200. The plugin thus
+follows oMLX's key settings (sub keys, unauthenticated inference, loopback
+without a key) without reading them. Steered inference itself is an ordinary
+oMLX request after the body rewrite and goes through oMLX's own checks.
 
 ## Kernel
 

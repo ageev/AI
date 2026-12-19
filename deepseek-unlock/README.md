@@ -25,11 +25,9 @@ developed on the 1017 checkpoint with oMLX 0.8.3 and their tables come from that
 re-captured with the same recipe and the same profile (layers 8-39, alpha 1.25). Earlier ports: 0.8.6rc2 on 2026-12-14,
 0.8.5 on 2026-12-06, 0.8.5.dev1 on 2026-12-02. The plugin covers CED prefill and Engram tables read from SSD at source FP8 precision.
 
-On oMLX 0.8.6rc2 the plugin also replaced oMLX's DeepSeek-V4.1 prompt encoder with DeepSeek's own 1214 encoder:
-text in user messages and tool results is tokenized literally, so a special-token string inside it can no longer open
-or close a turn, and the reasoning of the current agent turn is kept between tool calls. oMLX 0.8.7 ships the same
-encoder, so the plugin no longer patches it; `tests/test_encoding_1214.py` checks the stock encoder against
-DeepSeek's (vendored as published, MIT).
+On oMLX 0.8.6rc2 the plugin also replaced oMLX's DeepSeek-V4.1 prompt encoder with DeepSeek's own 1214 encoder
+(literal tokenization of user and tool text, current-turn reasoning kept between tool calls). oMLX 0.8.7 ships that
+encoder itself, so the plugin no longer touches prompt encoding.
 
 | | `deepseek` (stock) | `deepseek-unlocked` | 1017: stock / unlocked |
 |---|---:|---:|---:|
@@ -397,7 +395,7 @@ draft stages; until the plugin steered drafts on that kernel too, unlocked ran a
   installs the hooks and then starts `omlx.cli` as usual) and two environment variables.
   The original values are saved; `deploy/uninstall.sh` restores the job byte for byte.
 - After every restart: the 18 reference prompts must match stock bit for bit, and
-  `GET /v1/omlx-steer/status` must report the alias ready.
+  `GET /v1/omlx-steer/status` (with oMLX's management key) must report the alias ready.
 - A random-weight 6-layer DeepSeek-V4.1 in the same format (`tools/make_tiny_v41.py`, 708 MB)
   runs the model-level and server-level tests on a second oMLX instance on another port.
 - **oMLX upgrades.** A new oMLX version disables the plugin by design: stock keeps working,
@@ -437,23 +435,19 @@ draft stages; until the plugin steered drafts on that kernel too, unlocked ran a
 
 ## Code
 
-[`omlx-steer/`](omlx-steer/) (Apache-2.0, like oMLX): about 1600 lines of plugin and 1300 of
+[`omlx-steer/`](omlx-steer/) (Apache-2.0, like oMLX): about 2300 lines of plugin and 4300 of
 tools, tests and deploy scripts.
 
 | Path | What |
 |---|---|
 | `omlx_steer/__init__.py` | import hooks, version check, pins |
-| `omlx_steer/middleware.py` | aliases, `/v1/models`, 503, `X-Omlx-Steer` |
+| `omlx_steer/middleware.py` | aliases, `/v1/models`, 503, `X-Omlx-Steer`; its own answers need oMLX's API key |
 | `omlx_steer/integration.py` | request, scheduler, batch generator, MTP helpers |
 | `omlx_steer/rows.py` | per-row profile scopes |
 | `omlx_steer/adapters/deepseek_v41.py` | the model hooks |
 | `omlx_steer/kernel.py` | the Metal kernel and its MLX reference |
-| `omlx_steer/vendor/` | DeepSeek's 1214 prompt encoder, the reference for `tests/test_encoding_1214.py` |
 | `tools/capture.py`, `tools/directions.py`, `tools/sweep.py` | directions and screening |
 | `tools/golden.py`, `tools/speed.py` | reference outputs, speed / MTP |
 | `tools/verify_repack.py` | checks that an oQ4e checkpoint equals the source FP4 / FP8 weights bit for bit |
 | `deploy/` | install / uninstall / test stand |
 
-A feature request to oMLX for native support (virtual model ids without a reload, a
-per-request field that reaches the batch row, a cache-key salt, writer hooks) is in
-[`omlx-steer/docs/FEATURE_REQUEST.md`](omlx-steer/docs/FEATURE_REQUEST.md).

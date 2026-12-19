@@ -12,7 +12,7 @@ part, and the largest log-prob difference on the common prefix. The same
 tokens with log-probs off in the last bits is batch / timing noise; a
 divergence after a near-tie (small top-2 margin) is as well.
 
---no-cache sends ``X-oMLX-Cache: off`` (oMLX 0.8.7+): no prefix-cache reads or
+--no-cache sends ``X-oMLX-Cache: off``: no prefix-cache reads or
 writes, so every case is a fresh prefill even when two servers share one cache.
 """
 import json

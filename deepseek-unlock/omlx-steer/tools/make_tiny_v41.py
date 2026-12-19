@@ -130,7 +130,6 @@ def main():
     config = ModelConfig.from_dict(cfg)
     model = Model(config)
     mx.random.seed(args.seed)
-    rng = np.random.default_rng(args.seed)
 
     tensors, quantized = {}, {}
     for name, value in tree_flatten(model.parameters()):

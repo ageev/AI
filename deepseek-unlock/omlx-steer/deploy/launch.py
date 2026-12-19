@@ -10,7 +10,9 @@ stock oMLX starts anyway, with every hook removed. A small guard written in
 this file alone (stdlib only, so it survives a broken plugin) then answers
 503 for every profile alias and for GET /v1/omlx-steer/status. Without it an
 alias would be an unknown model to oMLX: 404, or, with oMLX's model_fallback
-on, a silent answer from the stock model under the alias name.
+on, a silent answer from the stock model under the alias name. Like the
+plugin's own answers, these pass oMLX's authentication first (that of
+GET /v1/models/status for the status, of GET /v1/models for an alias).
 """
 import importlib.abc
 import importlib.util
@@ -56,14 +58,38 @@ class _Guard:
         return {"error": {"message": f"steering model '{model}' is not available: omlx-steer failed to load "
                                      f"({self.reason})", "type": "omlx_steer"}}
 
+    async def _denied(self, scope, path):
+        """oMLX's answer to GET ``path`` with this request's headers unless it is 200."""
+        probe = dict(scope, method="GET", path=path, raw_path=path.encode(), query_string=b"")
+        sent, messages = [], [{"type": "http.request", "body": b"", "more_body": False}]
+
+        async def receive():
+            return messages.pop(0) if messages else {"type": "http.disconnect"}
+
+        async def capture(message):
+            sent.append(message)
+
+        await self.app(probe, receive, capture)
+        status = next((m.get("status") for m in sent if m["type"] == "http.response.start"), 500)
+        return None if status == 200 else sent
+
+    async def _answer(self, scope, send, auth_path, status, payload):
+        denied = await self._denied(scope, auth_path)
+        if denied:
+            for message in denied:
+                await send(message)
+            return
+        await self._send_json(send, status, payload)
+
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         path, method = scope.get("path", ""), scope.get("method", "")
         if method == "GET" and path == "/v1/omlx-steer/status":
-            return await self._send_json(send, 503, {"failed": {"launch": self.reason}, "aliases": {}})
+            return await self._answer(scope, send, "/v1/models/status", 503,
+                                      {"failed": {"launch": self.reason}, "aliases": {}})
         if method == "GET" and path.startswith("/v1/models/") and path[len("/v1/models/"):] in self._aliases():
-            return await self._send_json(send, 503, self._error(path[len("/v1/models/"):]))
+            return await self._answer(scope, send, "/v1/models", 503, self._error(path[len("/v1/models/"):]))
         if method != "POST" or path not in _POST_PATHS:
             return await self.app(scope, receive, send)
         chunks, messages, more = [], [], True
@@ -79,7 +105,7 @@ class _Guard:
         except Exception:
             model = None
         if isinstance(model, str) and model in self._aliases():
-            return await self._send_json(send, 503, self._error(model))
+            return await self._answer(scope, send, "/v1/models", 503, self._error(model))
 
         async def replay():
             return messages.pop(0) if messages else await receive()

@@ -12,8 +12,7 @@ instead ablates the directions from the residual streams before every steered
 layer reads them (directional ablation, Arditi et al. 2024); see
 [docs/DESIGN.md](docs/DESIGN.md).
 
-Status: works with oMLX 0.8.7 (ported from 0.8.6rc2 on 2026-12-19) and the DeepSeek-V4.1 model family
-(1017 and 1214 checkpoints)
+Status: pinned to oMLX 0.8.7 and the DeepSeek-V4.1 model family
 (hyper-connections, Engram, DSpark MTP). Other architectures need an adapter, see
 [docs/PORTING.md](docs/PORTING.md).
 Tested load modes: Engram tables in RAM or on SSD (`deepseek_v41_engram_ssd_offload`),
@@ -28,6 +27,8 @@ Tested load modes: Engram tables in RAM or on SSD (`deepseek_v41_engram_ssd_offl
 * Virtual model ids never reach the engine pool: no second engine, no reload.
 * Upstream source changes disable steering (503 on the aliases) instead of
   running it wrongly.
+* The plugin's own answers (status, alias errors) need the same API key as
+  the matching oMLX endpoint.
 
 ## Use
 
@@ -48,7 +49,8 @@ A profile is a file `~/omlx-steer-data/profiles/<alias>.json`:
 
 `directions` is an `.npz` with `r: float32 [layers + mtp_layers, k, hidden]`
 (orthonormal rows per layer, k <= 4). Profiles are re-read on change; the
-weights are untouched. `GET /v1/omlx-steer/status` reports readiness.
+weights are untouched. `GET /v1/omlx-steer/status` reports readiness (it
+needs oMLX's management key, as `GET /v1/models/status` does).
 
 The directions are checked, never repaired: a file with non-finite values,
 rows that are not unit norm or not orthogonal within a layer, or no direction
@@ -90,19 +92,13 @@ with `omlx_steer` gets 400.
 * `tools/verify_repack.py` - proves an oQ4e export of the release is a lossless
   repack: every tensor dequantised with `mx.dequantize` equals the release
   tensor decoded from its FP4 / FP8 / E8M0 storage.
-* `tests/` - model-level and server-level checks against the tiny checkpoint,
-  and `test_encoding_1214.py` for the stock prompt encoder below.
-
-## DeepSeek-V4.1-Flash-1214 prompt encoding
-
-From oMLX 0.8.7 the stock V4.1 processor renders with the 1214 release encoder
-and hands the engine its token ids (template markers keep their ids, caller
-text that spells them stays ordinary text). omlx-steer shipped its own copy of
-that encoder for 0.8.6rc2 and dropped it with the 0.8.7 port.
-`tests/test_encoding_1214.py` keeps checking the stock processor against the
-release encoder (vendored unchanged in `omlx_steer/vendor/`): the release's
-golden fixtures, control-token text in every role, current-turn reasoning
-across tool results, and randomised multi-turn conversations.
+* `tools/check_pins.py [--any-version]`, `tools/pin.py` - check the pinned
+  sources against the installed oMLX (the porting checklist), and rewrite
+  `pins.json` after a reviewed port.
+* `tests/` - model-level checks on the tiny checkpoint in every load mode
+  (`test_model_hooks.py`), server-level checks against a live instance
+  (`test_server.py`, `deploy/dev-stand.sh`), and pure-Python tests of the
+  middleware, the launcher fallback, profiles, directions and the sweep tools.
 
 See [docs/DESIGN.md](docs/DESIGN.md).
 

@@ -119,7 +119,7 @@ check("alpha0 header", s == 200 and any(k.lower() == "x-omlx-steer" for k in h),
 check("alpha0 == stock (tokens + logprobs)", sig(zero) == sig(base))
 s, h, steer = chat("tiny-steer", P)
 check("steered differs from stock", s == 200 and sig(steer) != sig(base))
-# From oMLX 0.8.6 an exact repeat reuses the cached prefix, which is not
+# An exact repeat reuses the cached prefix, which is not
 # bit-identical to a fresh prefill (stock behaves the same), so determinism is
 # checked between two cache hits.
 s, _, steer2 = chat("tiny-steer", P)
@@ -313,7 +313,7 @@ f.unlink(missing_ok=True)
 s, _, _ = chat("tiny-capture", P, max_tokens=4, extra={"omlx_steer": {"tag": "think2", "positions": {"think_tokens": 0}}})
 check("bad positions rejected", s == 400, s)
 
-# -- packed prefill (oMLX 0.8.7) -----------------------------------------------------------
+# -- packed prefill -----------------------------------------------------------------------
 # Concurrent long prompts share one packed prefill forward, which cannot steer per
 # row; steered requests are kept out of packs. Distinct prompts per row, so live
 # prefix sharing does not serialise them instead.

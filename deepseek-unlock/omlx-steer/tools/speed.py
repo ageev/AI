@@ -33,7 +33,7 @@ def stream(url, key, model, prompt, tokens, out, i):
             "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
                                  {"content-type": "application/json", "authorization": f"Bearer {key}"})
-    t0, first, n = time.time(), None, 0
+    first, n = None, 0
     with urllib.request.urlopen(req, timeout=3600) as r:
         for line in r:
             if not line.startswith(b"data: ") or line.strip() == b"data: [DONE]":
