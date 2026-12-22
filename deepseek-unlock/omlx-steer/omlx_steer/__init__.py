@@ -23,7 +23,7 @@ from pathlib import Path
 __version__ = "0.1.0"
 logger = logging.getLogger("omlx_steer")
 
-SUPPORTED_OMLX = ("0.8.7",)
+SUPPORTED_OMLX = ("0.8.8",)
 PINS_FILE = Path(__file__).with_name("pins.json")
 
 

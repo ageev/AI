@@ -39,15 +39,15 @@
  "omlx.request": {
   "Request.vlm_extra_key_ranges_for_cache": "3fbabca23e4f74e84bc956ef655958b39c7d8e43ecc1130524aa98b87be3b8f2",
   "Request.vlm_extra_key_token_start_for_cache": "3a41e0ea912da4b043c98ad31d97a0301ed61f0bf8282e3714d91090e94a06e0",
-  "Request.vlm_extra_keys_for_cache": "26e7e0e2b7b4fdfcd3009250b312dd2e68c6dea7de45bb07db9044b3cabdedb0"
+  "Request.vlm_extra_keys_for_cache": "bf881fcbcc0105a2d98ad18e767639bfd6e7910fc58701b8183067dc732597a5"
  },
  "omlx.scheduler": {
-  "Scheduler._do_external_prefill": "ae83734849f0134100692d1c2848d8edbd4e734bea7ffbc20239782ab667f6fa",
+  "Scheduler._do_external_prefill": "3b0e09b15b8a5f9af51dd29c800d91027d15ba2839a75c88fcf104f0b215244d",
   "Scheduler._forward_packed_prefill": "f664f46c04b67c1bc20d4c691a260971e73d60fd004327ab05fba32c797276c7",
   "Scheduler._forward_prefill_chunk": "2d4449d03fa2c4b85053852da34f621c109f3ecbc21d6f1009f493fa20c24aae",
   "Scheduler._insert_prefilled_request": "420152381a3bedb72709e689b3d41675cd6aa2eba7acf3dd31ff1e0f0678ca4d",
   "Scheduler._plan_prefill_rows": "3d85f6eaec0b96c9dd214264ad1d1d491e8f11d2e07493091cc5021ecdaf3c0a",
-  "Scheduler._schedule_waiting": "3f4370c502ac57dd61af2ddf35c514d51951d1884a4fdf8beb8bf7a8064f4f39",
+  "Scheduler._schedule_waiting": "ebb94f34379191e71fe189e7c9651d62daf9f3434202240d0d97b5ddf74d4fbe",
   "_patched_ppb_prompt": "8735ccc298a2bcc404b5af593bbd27723ee7060307f9adc5e28a005c959701fb",
   "_unregister_uid_row": "8df7354aafbb9ddc11df440016f4e8b70d9565f4987c43787e83266b1cd19a67",
   "_unregister_uid_rows_for_model": "9f27d6c9d42be7a4f27649ec0bf4f4e3bb52e2d4d936ef1b9979483016c12bc7"
