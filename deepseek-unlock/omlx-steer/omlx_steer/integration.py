@@ -169,6 +169,9 @@ def patch_scheduler(mod) -> None:
             return orig_prompt(self, tokens)
 
     PPB.prompt = prompt
+    # Here too, not only after apply(): oMLX applies the MTP patches only for a
+    # checkpoint that has draft heads.
+    _wrap_generation_batch()
 
 
 # -- MTP batch generator -------------------------------------------------------

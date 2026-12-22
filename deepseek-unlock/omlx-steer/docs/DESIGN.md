@@ -47,7 +47,7 @@ HTTP body {"model": "<alias>"}            middleware.py
   -> scheduler binds request -> uid         integration.patch_priming (bind_uid)
   -> every forward runs in a row scope      rows.py
        prefill: the request being prefilled
-       decode: GenerationBatch.uids
+       decode: GenerationBatch.uids, also for a checkpoint without draft heads
        MTP helpers: their own row batch / subset
   -> model hooks read the row profiles      adapters/deepseek_v41.py
 ```

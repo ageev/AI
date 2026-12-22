@@ -113,19 +113,24 @@ def main():
     ap.add_argument("--engram", choices=("bf16", "fp8"), default="bf16",
                     help="fp8: Engram tables as the -ngram release ships them "
                          "(F8_E4M3 rows, one F8_E8M0 scale per 32 channels, own shard)")
+    ap.add_argument("--no-mtp", action="store_true",
+                    help="without draft heads: oMLX then never applies its MTP patches")
     args = ap.parse_args()
 
     from omlx.patches.deepseek_v41 import apply_patch
 
     apply_patch()
     from omlx.patches.deepseek_v41.config import ModelConfig
+    from omlx.patches.deepseek_v41.convert import strip_draft_config
     from omlx.patches.deepseek_v41.model import Model
 
     src, out = Path(args.tokenizer_from), Path(args.out)
     real = json.loads((src / "config.json").read_text())
     cfg = {k: v for k, v in real.items() if k not in ("vision_config",)}
     cfg["text_config"] = tiny_text_config(real["text_config"], args.layout)
-    cfg["omlx_deepseek_v41"] = {"version": 1, "preserve_mtp": True, "quantized_modules": {}}
+    cfg["omlx_deepseek_v41"] = {"version": 1, "preserve_mtp": not args.no_mtp, "quantized_modules": {}}
+    if args.no_mtp:
+        strip_draft_config(cfg)
 
     config = ModelConfig.from_dict(cfg)
     model = Model(config)

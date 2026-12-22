@@ -1,6 +1,7 @@
 #!/bin/sh
 # Isolated test instance of oMLX + omlx-steer on the tiny checkpoint.
 #   dev-stand.sh start|stop|log
+# MODELS=<folder under $DEV/models> picks another checkpoint (default: tiny).
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 DEV="${OMLX_STEER_DEV:-$HOME/omlx-steer-dev}"
@@ -20,7 +21,7 @@ JSON
     if [ -n "${NOSTEER:-}" ]; then ENTRY="-m omlx.cli"; else ENTRY="$ROOT/deploy/launch.py"; fi
     OMLX_BASE_PATH="$DEV/base" OMLX_STEER_PROFILES="$DEV/profiles" OMLX_STEER_SWEEP=1 \
         nohup "$ROOT/deploy/omlx-python.sh" $ENTRY serve \
-        --model-dir "$DEV/models/tiny" --host 127.0.0.1 --port "$PORT" > "$DEV/server.log" 2>&1 &
+        --model-dir "$DEV/models/${MODELS:-tiny}" --host 127.0.0.1 --port "$PORT" > "$DEV/server.log" 2>&1 &
     echo $! > "$DEV/server.pid"
     echo "started pid $(cat "$DEV/server.pid") on 127.0.0.1:$PORT"
     ;;
