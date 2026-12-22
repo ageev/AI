@@ -2,13 +2,14 @@
 
 ``install()`` registers post-import hooks: each oMLX module is patched right
 after it is first imported, and only if the sources of the functions the
-patch relies on match the pinned hashes (pins.json). Any mismatch leaves the
-module untouched; the steering aliases then answer 503 while the stock model
-keeps working exactly as before.
+patch relies on match the pinned hashes (pins.json). A mismatch or a patch that
+fails turns steering off: the aliases answer 503 and the stock model keeps
+working exactly as before.
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib.abc
 import importlib.util
@@ -19,6 +20,9 @@ import os
 import sys
 import threading
 from pathlib import Path
+
+from . import rows
+from .profiles import ProfileError, ProfileStore
 
 __version__ = "0.1.0"
 logger = logging.getLogger("omlx_steer")
@@ -53,10 +57,13 @@ class State:
         self.failed: dict[str, str] = {}
         self.required: dict[str, set[str]] = {}
 
+    def fail(self, name: str, reason: str) -> None:
+        self.failed[name] = self.reason = reason
+
     def ready(self, model_type) -> bool:
         if self.failed:
             return False
-        need = self.required.get(model_type or "", None)
+        need = self.required.get(model_type)
         if need is None:
             self.reason = f"no steering adapter for model type {model_type!r}"
             return False
@@ -67,11 +74,12 @@ class State:
         return True
 
     def status(self) -> dict:
-        from . import rows
-
         aliases = {}
-        for alias, raw in self.store.aliases().items():
-            aliases[alias] = {"base_model": raw.get("base_model"), "ready": self.ready(raw.get("model_type"))}
+        for alias, entry in self.store.entries().items():
+            if isinstance(entry, ProfileError):
+                aliases[alias] = {"ready": False, "error": str(entry)}
+            else:
+                aliases[alias] = {"base_model": entry.file.base_model, "ready": self.ready(entry.file.model_type)}
         return {
             "version": __version__,
             "sweep": self.store.sweep_enabled,
@@ -81,9 +89,6 @@ class State:
             "stats": dict(rows.stats),
             "models": {k: dict(v) for k, v in rows.models.items()},
         }
-
-
-STATE: State | None = None
 
 
 def _check_pins(module, names, pins) -> str | None:
@@ -101,71 +106,29 @@ def _check_pins(module, names, pins) -> str | None:
     return None
 
 
-def _plan():
-    from . import integration
-    from .adapters import deepseek_v41
+def _patch(state, pins, name, pinned, patch):
+    """Check the pins of ``pinned`` (module name -> functions), then patch those modules.
 
-    plan = {
-        "omlx.request": (integration.PINNED["omlx.request"], integration.patch_request),
-        "omlx.patches.mlx_lm_mtp.prompt_priming": (
-            integration.PINNED["omlx.patches.mlx_lm_mtp.prompt_priming"],
-            integration.patch_priming,
-        ),
-        "omlx.scheduler": (integration.PINNED["omlx.scheduler"], integration.patch_scheduler),
-        "omlx.patches.mlx_lm_mtp.batch_generator": (
-            integration.PINNED["omlx.patches.mlx_lm_mtp.batch_generator"],
-            integration.patch_batch_generator,
-        ),
-        "omlx.patches.mlx_lm_mtp.fused_batch": (
-            integration.PINNED["omlx.patches.mlx_lm_mtp.fused_batch"],
-            integration.patch_fused_batch,
-        ),
-    }
-    adapter_modules = list(deepseek_v41.PINNED)
-    adapter = {
-        # The vendor package is imported as a whole at model load; patch once
-        # its last module is in sys.modules.
-        "trigger": "omlx.patches.deepseek_v41.loading",
-        "modules": adapter_modules,
-        "pins": deepseek_v41.PINNED,
-        "install": deepseek_v41.install,
-        "model_type": deepseek_v41.MODEL_TYPE,
-    }
-    return plan, adapter
-
-
-def _apply_module(state, pins, name, module, names, patch):
-    err = _check_pins(module, names, pins)
-    if err:
-        state.failed[name] = err
-        state.reason = err
-        logger.error("omlx-steer: not patching %s: %s", name, err)
-        return
-    patch(module)
-    state.patched.add(name)
-    logger.info("omlx-steer: patched %s", name)
-
-
-def _apply_adapter(state, pins, adapter):
-    modules = {}
-    for name in adapter["modules"]:
-        module = sys.modules.get(name)
-        if module is None:
-            module = importlib.import_module(name)
-        modules[name] = module
-        err = _check_pins(module, adapter["pins"][name], pins)
-        if err:
-            state.failed[name] = err
-            state.reason = err
-            logger.error("omlx-steer: adapter %s disabled: %s", adapter["model_type"], err)
-            return
-    adapter["install"](modules)
-    state.patched.update(adapter["modules"])
+    Runs inside an import of oMLX, so nothing may escape: oMLX has to start.
+    """
+    try:
+        modules = {module: importlib.import_module(module) for module in pinned}
+        for module, names in pinned.items():
+            err = _check_pins(modules[module], names, pins)
+            if err:
+                raise RuntimeError(err)
+        patch(modules)
+    except Exception as exc:
+        state.fail(name, str(exc))
+        logger.exception("omlx-steer: %s not patched, steering disabled", name)
+    else:
+        state.patched.update(pinned)
+        logger.info("omlx-steer: patched %s", name)
 
 
 class _Finder(importlib.abc.MetaPathFinder):
     def __init__(self, hooks):
-        self.hooks = hooks  # module name -> callable(module)
+        self.hooks = hooks  # module name -> callable()
         self._busy = set()
 
     def find_spec(self, fullname, path, target=None):
@@ -184,7 +147,7 @@ class _Finder(importlib.abc.MetaPathFinder):
 
         def exec_module(module, _original=original):
             _original(module)
-            hook(module)
+            hook()
 
         loader.exec_module = exec_module
         return spec
@@ -192,59 +155,53 @@ class _Finder(importlib.abc.MetaPathFinder):
 
 def install(profiles_dir: str | os.PathLike | None = None, *, sweep: bool | None = None) -> State:
     """Install hooks; call before ``omlx`` modules are imported."""
-    global STATE
-    from .profiles import ProfileStore
-
     root = Path(profiles_dir or os.environ.get("OMLX_STEER_PROFILES", Path.home() / "omlx-steer-data" / "profiles"))
     if sweep is None:
         sweep = os.environ.get("OMLX_STEER_SWEEP", "") == "1"
     state = State(ProfileStore(root, sweep_enabled=sweep))
-    STATE = state
 
     from omlx._version import __version__ as omlx_version
 
-    if omlx_version not in SUPPORTED_OMLX:
-        state.failed["omlx"] = f"oMLX {omlx_version} is not supported (pinned {SUPPORTED_OMLX})"
-        state.reason = state.failed["omlx"]
+    hooks = {"omlx.server": lambda: _add_middleware(state)}
+    if omlx_version in SUPPORTED_OMLX:
+        hooks |= _patch_hooks(state)
+    else:
+        state.fail("omlx", f"oMLX {omlx_version} is not supported (pinned {SUPPORTED_OMLX})")
         logger.error("omlx-steer: %s; steering disabled", state.reason)
-        _install_middleware_hook(state)
-        return state
-    pins = json.loads(PINS_FILE.read_text())
-    plan, adapter = _plan()
-    # fused_batch is imported lazily by the first shared MTP verify; it is
-    # patched when that happens and is not needed before.
-    state.required[adapter["model_type"]] = (set(plan) - {"omlx.patches.mlx_lm_mtp.fused_batch"}) | set(
-        adapter["modules"]
-    )
-
-    hooks = {}
-    for name, (names, patch) in plan.items():
-        hooks[name] = lambda module, _n=name, _names=names, _patch=patch: _apply_module(
-            state, pins, _n, module, _names, _patch
-        )
-    hooks[adapter["trigger"]] = lambda module: _apply_adapter(state, pins, adapter)
-    for name, hook in list(hooks.items()):
-        if name in sys.modules:
-            hook(sys.modules[name])
-            hooks.pop(name)
+    for name in [name for name in hooks if name in sys.modules]:
+        hooks.pop(name)()
     sys.meta_path.insert(0, _Finder(hooks))
-    _install_middleware_hook(state)
     logger.info("omlx-steer %s: profiles in %s, sweep %s", __version__, root, "on" if sweep else "off")
     return state
 
 
-def _install_middleware_hook(state):
-    def add(module):
-        from .middleware import SteerMiddleware
+def _patch_hooks(state) -> dict:
+    """Module name -> patch to apply right after that module is first imported."""
+    from . import integration
+    from .adapters import deepseek_v41
 
-        module.app.add_middleware(SteerMiddleware, state=state)
-        logger.info("omlx-steer: middleware installed")
+    pins = json.loads(PINS_FILE.read_text())
+    hooks = {
+        name: functools.partial(_patch, state, pins, name, {name: names}, lambda m, n=name: integration.PATCHES[n](m[n]))
+        for name, names in integration.PINNED.items()
+    }
 
-    if "omlx.server" in sys.modules:
-        add(sys.modules["omlx.server"])
-        return
-    for finder in sys.meta_path:
-        if isinstance(finder, _Finder):
-            finder.hooks["omlx.server"] = add
-            return
-    sys.meta_path.insert(0, _Finder({"omlx.server": add}))
+    # The vendor package is imported as a whole at model load, "loading" last. The
+    # integration modules oMLX has not imported by then (fused_batch waits for the
+    # first shared MTP verify) are imported too: a changed one must not turn up
+    # in the middle of a request.
+    adapter = {**dict.fromkeys(integration.PINNED, ()), **deepseek_v41.PINNED}
+    hooks["omlx.patches.deepseek_v41.loading"] = functools.partial(
+        _patch, state, pins, deepseek_v41.MODEL_TYPE, adapter, deepseek_v41.install)
+    state.required[deepseek_v41.MODEL_TYPE] = {*integration.PINNED, *deepseek_v41.PINNED}
+    return hooks
+
+
+def _add_middleware(state):
+    from starlette.middleware import Middleware
+
+    from .middleware import SteerMiddleware
+
+    # Innermost: oMLX's body size limit and CORS headers then cover the plugin too.
+    sys.modules["omlx.server"].app.user_middleware.append(Middleware(SteerMiddleware, state=state))
+    logger.info("omlx-steer: middleware installed")

@@ -58,6 +58,7 @@ The second run compares against the baseline and checks:
      the fused-vs-generic gap of stock drafts.
 """
 
+import contextlib
 import json
 import sys
 import tempfile
@@ -190,7 +191,7 @@ from omlx.patches.deepseek_v41 import language as LG  # noqa: E402
 
 from omlx_steer import rows as R  # noqa: E402
 from omlx_steer.adapters import deepseek_v41 as A  # noqa: E402
-from omlx_steer.kernel import _reference, project  # noqa: E402
+from omlx_steer.kernel import project  # noqa: E402
 
 base = dict(mx.load(OUT))
 fails = []
@@ -246,7 +247,6 @@ for layer in range(n_total):
 (tmp / "dirs").mkdir()
 np.savez(tmp / "dirs" / "t.npz", r=dirs)
 for alias, extra in (("tiny-steer", {"alpha": 1.0}), ("tiny-zero", {"alpha": 0.0}),
-                     ("tiny-steer-mlx", {"alpha": 1.0, "impl": "mlx"}),
                      ("tiny-stream", {"alpha": 1.0, "mode": "stream"}),
                      ("tiny-stream-zero", {"alpha": 0.0, "mode": "stream"})):
     (tmp / f"{alias}.json").write_text(json.dumps(dict({
@@ -254,12 +254,11 @@ for alias, extra in (("tiny-steer", {"alpha": 1.0}), ("tiny-zero", {"alpha": 0.0
         "directions": "dirs/t.npz", "layers": "all"}, **extra)))
 steer = state.store.resolve("tiny-steer")
 zero = state.store.resolve("tiny-zero")
-steer_mlx = state.store.resolve("tiny-steer-mlx")
 stream = state.store.resolve("tiny-stream")
 stream_zero = state.store.resolve("tiny-stream-zero")
-check("stream profile parsed", stream.stream and stream.stream_final and stream.final_layer(cfg.n_layers) == cfg.n_layers - 1,
-      (stream.mode, stream.stream_final))
-check("writer profile unchanged by the new keys", steer.mode == "writer" and not steer.stream_final)
+check("stream profile parsed", stream.stream and stream.file.stream_final and stream.final_layer(cfg.n_layers) == cfg.n_layers - 1,
+      stream.file)
+check("writer profile unchanged by the new keys", not steer.stream and steer.final_layer(cfg.n_layers) is None)
 
 # 2. alpha 0 == stock
 with R.scope((zero,)):
@@ -318,30 +317,7 @@ for writer, layers in want.items():
     missing = sorted(layers - calls.get(writer, set()))
     check(f"{writer} writer projected on every layer", not missing, f"missing {missing}" if missing else "")
 
-# 7. mixed impl: the MLX reference wins
-impls = []
 orig_project = A.project
-
-
-def project_spy(y, dirs, alphas, impl="kernel"):
-    if sum(d is not None for d in dirs) == 2:
-        impls.append(impl)
-    return orig_project(y, dirs, alphas, impl=impl)
-
-
-with R.scope((steer,)):
-    _, cm1 = prefill(P1)
-with R.scope((steer_mlx,)):
-    _, cm2 = prefill(P2)
-t1_base, t2_base = int(mx.argmax(base["prefill1"])), int(mx.argmax(base["prefill2"]))
-A.project = project_spy
-try:
-    with R.scope((steer, steer_mlx)):
-        batched([t1_base, t2_base], [cm1, cm2])
-finally:
-    A.project = orig_project
-check("mixed kernel/mlx batch runs the reference", bool(impls) and set(impls) == {"mlx"},
-      f"({len(impls)} calls, {sorted(set(impls))})")
 
 # 8. stream mode, alpha 0 == stock on every path
 with R.scope((stream_zero,)):
@@ -463,7 +439,7 @@ def dump_run(prof, ids):
                 mx.eval(model(mx.array([chunk]), cache=cache))
     with R.scope((prof,), "decode"):
         mx.eval(model(mx.array([ids[-1:]]), cache=cache))
-    path = tmp / "cap" / f"{prof.capture['tag']}.npz"
+    path = prof.capture_path
     return dict(np.load(path)) if path.exists() else {}
 
 
@@ -559,7 +535,7 @@ def think_run(prof, stop_step=False):
 
 
 think3 = state.store.resolve("think3")
-check("positions parsed", think3.positions == {"think_tokens": 3}, think3.positions)
+check("positions parsed", think3.file.positions.think_tokens == 3, think3.file.positions)
 accepted = think_run(think3)
 f3 = tmp / "cap" / "think3.npz"
 if not accepted:
@@ -588,12 +564,25 @@ if think_run(state.store.resolve("think-stop"), stop_step=True):
     check("positions: stop_id ends the average (g1 only)", fs.exists() and int(np.load(fs)["think_count"]) == 1)
 check("positions: no request state left behind", not A._THINK, list(A._THINK))
 
-# 5. kernel vs reference
+# 5. kernel vs the same projection in MLX ops
+def reference(y, dirs, alphas):
+    out = []
+    for row, d, a in zip(y, dirs, alphas):
+        x = row.astype(mx.float32)
+        out.append(row if d is None else (x - a * ((x @ d.T) @ d)).astype(y.dtype))
+    return mx.stack(out)
+
+
+try:
+    project(mx.zeros((7, cfg.dim)), [mx.array(dirs[3]), None], [1.0, 0.0])
+    check("kernel refuses tokens that do not split into rows", False)
+except ValueError as exc:
+    check("kernel refuses tokens that do not split into rows", True, exc)
 mx.random.seed(5)
 y = (mx.random.normal((3, 5, cfg.dim)) * 3).astype(mx.bfloat16)
 ds = [mx.array(dirs[3]), None, mx.array(dirs[4][:1])]
 k = project(y, ds, [1.0, 0.0, 0.7])
-r = _reference(y, ds, [1.0, 0.0, 0.7])
+r = reference(y, ds, [1.0, 0.0, 0.7])
 kd = float(mx.max(mx.abs(k.astype(mx.float32) - r.astype(mx.float32))))
 same("kernel stock row untouched", k[1], y[1])
 # both round to bf16: allow one bf16 step (8 mantissa bits) at the largest magnitude
@@ -603,7 +592,7 @@ check("kernel vs reference", kd <= tol, f"max|d|={kd:.3g} (1 bf16 step {tol:.3g}
 h4 = (mx.random.normal((2, 3, 4, cfg.dim)) * 3).astype(mx.bfloat16)
 ds2 = [mx.array(dirs[1]), mx.array(dirs[2])]
 k4 = project(h4, ds2, [1.0, 1.0])
-r4 = _reference(h4, ds2, [1.0, 1.0])
+r4 = reference(h4, ds2, [1.0, 1.0])
 kd4 = float(mx.max(mx.abs(k4.astype(mx.float32) - r4.astype(mx.float32))))
 tol4 = 2.0 ** -7 * float(mx.max(mx.abs(r4.astype(mx.float32))))
 check("kernel per-row grouping on [B, R, hc, D] streams", kd4 <= tol4, f"max|d|={kd4:.3g}")
@@ -659,10 +648,10 @@ stock_g = generic_stages(lambda: draft_hidden((None, None)))
 def projecting(fn):
     sites = []
 
-    def spy(y, dirs, alphas, impl="kernel"):
+    def spy(y, dirs, alphas):
         if any(d is not None and a != 0.0 for d, a in zip(dirs, alphas)):
             sites.append(tuple(y.shape[1:]) if y.ndim > 2 else ("rows", y.shape[-1]))
-        return orig_project(y, dirs, alphas, impl=impl)
+        return orig_project(y, dirs, alphas)
 
     A.project = spy
     try:
@@ -725,6 +714,22 @@ try:
     check("kernel refuses a direction of another width", False)
 except ValueError as exc:
     check("kernel refuses a direction of another width", "width" in str(exc), str(exc))
+
+# -- a forward that cannot be matched to requests must not run stock -------------
+from omlx.patches.mlx_lm_mtp.batch_generator import _MtpStepFallback  # noqa: E402
+
+with R.scope(()):
+    caches = [prefill(P1)[1] for _ in range(4)]
+R._bound(lm)[7] = steer
+for name, rows_scope, n in (("outside of any scope", None, 1), ("in a scope of other rows", (steer, None), 3)):
+    try:
+        with contextlib.nullcontext() if rows_scope is None else R.scope(rows_scope):
+            batched([3] * n, [caches.pop() for _ in range(n)])
+        check(f"forward {name} refused", False)
+    except _MtpStepFallback as exc:
+        check(f"forward {name} refused", True, exc)
+R.unbind_model(lm)
+check("both counted", R.stats["ambiguous_main"] == 2, R.stats)
 
 print("stats", R.stats)
 print("RESULT", "OK" if not fails else f"FAILED {fails}")

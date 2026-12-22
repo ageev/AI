@@ -37,12 +37,12 @@ Generic, reuse as is:
 | `profiles.py` | profile files, their sha, sweep overrides |
 | `integration.py` | carries "which request owns which batch row" through the oMLX request, scheduler and MTP batch code; adds the profile sha to the prefix / SSD cache key |
 | `rows.py` | row scopes: which profile each row of the current forward has |
-| `kernel.py` | the projection above, per row, as a Metal kernel plus an MLX reference |
+| `kernel.py` | the projection above, per row, as a Metal kernel |
 | `__init__.py` | source-hash pins, import hooks, readiness, `/v1/omlx-steer/status` |
 | `tools/` | capture, direction extraction, sweeps, alpha search, golden outputs, paired tests |
 
 Per model, write a new file in `omlx_steer/adapters/` (use `deepseek_v41.py`
-as the template) and register it in `__init__._plan()`.
+as the template) and register it in `__init__._patch_hooks()`.
 
 ## Writing an adapter
 
@@ -63,8 +63,8 @@ as the template) and register it in `__init__._plan()`.
    than copy their bodies; when a copy is unavoidable, keep it minimal.
 4. **Know the row of every tensor.** Prefill runs one request, decode runs
    the batch's uids, verification runs `[B * R]` rows. Use `rows.scope` /
-   `rows.resolve`. If the rows are ambiguous, raise; never fall back to
-   stock without saying so.
+   `rows.resolve`, which raises if the rows are ambiguous or no scope is
+   open; never fall back to stock without saying so.
 5. **Pin what you touch.** Add every wrapped or copied function to the
    adapter's `PINNED` and regenerate `pins.json` with `tools/pin.py`. When
    upstream changes one, steering turns off (503 on the alias) instead of

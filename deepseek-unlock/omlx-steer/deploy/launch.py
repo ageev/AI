@@ -7,7 +7,7 @@ Equivalent to ``omlx-cli <args>`` plus the steering hooks. Environment:
 If the plugin cannot be imported or installed (renamed module, changed Python
 layout in a new oMLX bundle, a bug), the traceback is logged at ERROR and
 stock oMLX starts anyway, with every hook removed. A small guard written in
-this file alone (stdlib only, so it survives a broken plugin) then answers
+this file alone (so it survives a broken plugin) then answers
 503 for every profile alias and for GET /v1/omlx-steer/status. Without it an
 alias would be an unknown model to oMLX: 404, or, with oMLX's model_fallback
 on, a silent answer from the stock model under the alias name. Like the
@@ -31,8 +31,6 @@ _log = logging.getLogger("omlx_steer")
 _log.addHandler(_handler)
 _log.setLevel(logging.INFO)
 _log.propagate = False
-
-_POST_PATHS = ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses")
 
 
 def _profiles_dir():
@@ -90,19 +88,15 @@ class _Guard:
                                       {"failed": {"launch": self.reason}, "aliases": {}})
         if method == "GET" and path.startswith("/v1/models/") and path[len("/v1/models/"):] in self._aliases():
             return await self._answer(scope, send, "/v1/models", 503, self._error(path[len("/v1/models/"):]))
-        if method != "POST" or path not in _POST_PATHS:
+        kind = dict(scope["headers"]).get(b"content-type", b"application/json").split(b";")[0].strip().lower()
+        if method != "POST" or not path.startswith("/v1/") or not kind.endswith(b"json"):
             return await self.app(scope, receive, send)
-        chunks, messages, more = [], [], True
-        while more:
-            message = await receive()
-            messages.append(message)
-            if message["type"] != "http.request":
-                break
-            chunks.append(message.get("body", b""))
-            more = message.get("more_body", False)
+        messages = [await receive()]
+        while messages[-1].get("more_body", False):
+            messages.append(await receive())
         try:
-            model = json.loads(b"".join(chunks)).get("model")
-        except Exception:
+            model = json.loads(b"".join(message.get("body", b"") for message in messages))["model"]
+        except (ValueError, TypeError, KeyError):
             model = None
         if isinstance(model, str) and model in self._aliases():
             return await self._answer(scope, send, "/v1/models", 503, self._error(model))
@@ -134,7 +128,10 @@ class _ServerHook(importlib.abc.MetaPathFinder):
         def exec_module(module):
             original(module)
             try:
-                module.app.add_middleware(_Guard, reason=self.reason, root=_profiles_dir())
+                from starlette.middleware import Middleware
+
+                # Innermost, as the plugin's own middleware (see omlx_steer/__init__.py).
+                module.app.user_middleware.append(Middleware(_Guard, reason=self.reason, root=_profiles_dir()))
                 _log.error("omlx-steer: plugin not loaded; steering aliases answer 503")
             except Exception:
                 _log.exception("omlx-steer: 503 guard not installed; aliases are unknown models to oMLX")

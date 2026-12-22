@@ -1,4 +1,4 @@
-"""Profile parsing and validation (numpy only, no MLX, no server).
+"""Profile parsing and validation (no model, no server).
 
     python tests/test_profiles.py
 """
@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory() as tmp:
     store = ProfileStore(root, sweep_enabled=True)
 
     w = store.resolve("w")
-    check("writer is the default mode", w.mode == "writer" and not w.stream and not w.stream_final)
+    check("writer is the default mode", not w.stream and w.file.mode == "writer")
     check("writer has no final layer", w.final_layer(6) is None)
     # The sha of a profile without the new keys is computed exactly as before
     # (canonical JSON of the file + directions sha): published profiles keep their cache keys.
@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("writer profile sha unchanged", w.sha == old, (w.sha, old))
 
     s = store.resolve("s")
-    check("stream mode parsed, stream_final defaults to true", s.stream and s.stream_final)
+    check("stream mode parsed, stream_final defaults to true", s.stream and s.file.stream_final)
     check("stream final layer = last steered backbone layer", s.final_layer(6) == 5, s.final_layer(6))
     check("stream_final false honoured", store.resolve("s-nofinal").final_layer(6) is None)
     s_all = store.resolve("s-all")
@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory() as tmp:
             check(f"{alias} rejected", True, str(exc))
 
     ov = store.resolve("sweep", {"mode": "stream", "stream_final": False})
-    check("mode / stream_final are sweep overrides", ov.stream and not ov.stream_final)
+    check("mode / stream_final are sweep overrides", ov.stream and not ov.file.stream_final)
     check("override changes the sha", ov.sha != store.resolve("sweep").sha)
     try:
         store.resolve("sweep", {"mode": "nope"})
@@ -81,14 +81,16 @@ with tempfile.TemporaryDirectory() as tmp:
     # dump_logprobs (teacher-forced KL)
     write("cap", alpha=0.0, sweep=True, capture={"dir": "kl"})
     d = store.resolve("cap", {"tag": "t1", "dump_logprobs": {"from_token": 40}})
-    check("dump_logprobs parsed with topk default 16", d.dump_logprobs == {"from_token": 40, "topk": 16}, d.dump_logprobs)
-    check("profiles without dump_logprobs have none", w.dump_logprobs is None and store.resolve("cap").dump_logprobs is None)
+    dump = d.file.dump_logprobs
+    check("dump_logprobs parsed with topk default 16", (dump.from_token, dump.topk, dump.support) == (40, 16, None), dump)
+    check("profiles without dump_logprobs have none", store.resolve("cap").file.dump_logprobs is None)
     d2 = store.resolve("cap", {"tag": "t1", "dump_logprobs": {"from_token": 41}})
     check("dump spec is part of the sha (cache salt)", d.sha != d2.sha)
     check("the capture tag is part of the sha (cache salt)",
           store.resolve("cap", {"tag": "t2", "dump_logprobs": {"from_token": 40}}).sha != d.sha)
     sup = store.resolve("cap", {"tag": "c", "dump_logprobs": {"from_token": 3, "topk": 4, "support": "kl.stock.0"}})
-    check("dump support tag kept", sup.dump_logprobs["support"] == "kl.stock.0")
+    check("dump support tag kept", sup.file.dump_logprobs.support == "kl.stock.0")
+    check("the tag names the capture file", sup.capture_path == root.resolve() / "kl" / "c.npz", sup.capture_path)
     for bad in ({"from_token": -1}, {"from_token": True}, {"topk": 0}, {"topk": 257}, {"topk": 2.5},
                 {"support": "../x"}, {"support": ".hidden"}, {"extra": 1}, []):
         try:
@@ -104,9 +106,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # positions (in-think capture)
     t = store.resolve("cap", {"tag": "t", "positions": {"think_tokens": 64, "stop_id": 128822}})
-    check("positions parsed", t.positions == {"think_tokens": 64, "stop_id": 128822}, t.positions)
+    check("positions parsed", (t.file.positions.think_tokens, t.file.positions.stop_id) == (64, 128822), t.file.positions)
     check("positions are part of the sha", t.sha != store.resolve("cap", {"tag": "t"}).sha)
-    check("profiles without positions have none", w.positions is None)
     for bad in ({}, {"think_tokens": 0}, {"think_tokens": 5000}, {"think_tokens": "8"},
                 {"think_tokens": 8, "stop_id": -1}, {"think_tokens": 8, "stop_id": True}, {"think_tokens": 8, "x": 1}):
         try:
@@ -138,10 +139,10 @@ with tempfile.TemporaryDirectory() as tmp:
     np.savez(root / "dirs" / "int.npz", r=np.zeros((9, 2, 16), np.int32))
     np.savez(root / "dirs" / "noR.npz", x=good)
 
-    def prof(alias, directions, **extra):
-        spec = {"alias": alias, "base_model": "tiny", "model_type": "deepseek_v41",
+    def prof(name, directions, **extra):
+        spec = {"alias": name, "base_model": "tiny", "model_type": "deepseek_v41",
                 "directions": f"dirs/{directions}.npz", **extra}
-        (root / f"{alias}.json").write_text(json.dumps(spec))
+        (root / f"{name}.json").write_text(json.dumps(spec))
 
     prof("ok", "good", layers=["1-5"])
     prof("all", "good", layers="all")
@@ -152,6 +153,34 @@ with tempfile.TemporaryDirectory() as tmp:
     prof("own", "good", layers=["1-5"], mtp="own")
     prof("fp", "good", layers=["1-5"], model_fingerprint="0123456789abcdef")
     prof("fp-bad", "good", layers=["1-5"], model_fingerprint="0123")
+    (root / "dirs" / "text.npz").write_text("not an archive")
+    prof("text", "text")
+    prof("gone", "gone")
+    prof("swept", "good", sweep=True)
+    # alias -> (part of the reason, file content or keys to add)
+    BAD = {
+        "json": ("Expecting", "{,"),
+        "json-list": ("not a JSON object", "[]"),
+        "nan-alpha": ("alpha", {"alpha": float("nan")}),
+        "neg-alpha": ("alpha", {"alpha": -1}),
+        "big-alpha": ("alpha", {"alpha": 2.5}),
+        "text-alpha": ("alpha", {"alpha": "1"}),
+        "list-alpha": ("alpha", {"alpha": [1]}),
+        "alpha-key": ("layer ids", {"alpha": {"1-5": 1.0}}),
+        "int-layers": ("layers", {"layers": 5}),
+        "text-layers": ("layers", {"layers": ["a-b"]}),
+        "far-layers": ("not within the 9 rows", {"layers": ["0-99999999999"]}),
+        "back-layers": ("not within the 9 rows", {"layers": ["5-1"]}),
+        "no-base": ("base_model", {"base_model": None}),
+        "typo": ("alhpa", {"alhpa": 1.0}),
+        "writer": ("writers", {"writers": ["head"]}),
+        "alias": ("alias must equal", {"alias": "other"}),
+    }
+    for name, (_, content) in BAD.items():
+        if isinstance(content, str):
+            (root / f"{name}.json").write_text(content)
+        else:
+            prof(name, "good", **content)
     store = ProfileStore(root)
 
     def refused(alias, needle):
@@ -167,12 +196,22 @@ with tempfile.TemporaryDirectory() as tmp:
     refused("k5", "at most 4")
     refused("int", "floating point")
     refused("noR", "no 'r' array")
+    refused("text", "text.npz")
+    refused("gone", "No such file")
     refused("gap", "without directions: 6-7")
-    refused("neg", "without directions: -1")
-    refused("fp-bad", "16 lowercase hex")
+    refused("neg", "layers")
+    refused("fp-bad", "model_fingerprint")
+    for name, value in BAD.items():
+        refused(name, value[0])
+    entries = store.entries()
+    check("broken files stay known, with the reason", all(isinstance(entries[name], ProfileError) for name in BAD),
+          sorted(name for name in BAD if not isinstance(entries.get(name), ProfileError)))
+    check("a broken file does not hide the others", entries["ok"].file.base_model == "tiny" and len(entries) == len(
+        list(root.glob("*.json"))))
+    check("a sweep profile without sweep mode is known but refused", "disabled" in str(entries["swept"]))
     ok = store.resolve("ok")
-    check("valid file resolves", ok.projects and ok.layers == frozenset(range(1, 6)))
-    check("layers 'all' tolerates zero rows", store.resolve("all").projects)
+    check("valid file resolves", ok.layers == frozenset(range(1, 6)) and sorted(ok.dirs) == list(range(6)))
+    check("layers 'all' tolerates zero rows", store.resolve("all").direction(7) is None)
 
     model = dict(n_layers=6, n_mtp=3, hidden=16, fingerprint="0123456789abcdef")
     check("fitting model: no error", ok.model_error(**model) is None)
@@ -189,6 +228,13 @@ with tempfile.TemporaryDirectory() as tmp:
     check("profiles without a fingerprint accept any model",
           ok.model_error(**dict(model, fingerprint="ffffffffffffffff")) is None)
     check("fingerprint is part of the sha", fp.sha != ok.sha)
+
+    before = store.resolve("ok")
+    check("an unchanged profile is one object", store.resolve("ok") is before)
+    prof("ok", "good", layers=["1-5"], alpha=0.5)
+    check("a changed profile is read again", store.resolve("ok").alpha_for(3) == 0.5 and store.resolve("ok").sha != before.sha)
+    (root / "ok.json").unlink()
+    refused("ok", "gone")
 
 print("RESULT", "OK" if not fails else f"FAILED {fails}")
 sys.exit(1 if fails else 0)

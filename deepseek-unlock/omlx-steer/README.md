@@ -27,6 +27,8 @@ Tested load modes: Engram tables in RAM or on SSD (`deepseek_v41_engram_ssd_offl
 * Virtual model ids never reach the engine pool: no second engine, no reload.
 * Upstream source changes disable steering (503 on the aliases) instead of
   running it wrongly.
+* A request to an alias is steered or fails. A broken profile answers 400 with
+  the reason, on every endpoint, also with oMLX's `model_fallback` on.
 * The plugin's own answers (status, alias errors) need the same API key as
   the matching oMLX endpoint.
 
@@ -48,13 +50,16 @@ A profile is a file `~/omlx-steer-data/profiles/<alias>.json`:
 ```
 
 `directions` is an `.npz` with `r: float32 [layers + mtp_layers, k, hidden]`
-(orthonormal rows per layer, k <= 4). Profiles are re-read on change; the
-weights are untouched. `GET /v1/omlx-steer/status` reports readiness (it
-needs oMLX's management key, as `GET /v1/models/status` does).
+(orthonormal rows per layer, k <= 4), `alpha` a number from 0 to 2 or one per
+layer, `{"default": 1.0, "20": 0.5}`. All keys: `ProfileFile` in
+`omlx_steer/profiles.py`. Profiles are re-read on change; the weights are
+untouched. `GET /v1/omlx-steer/status` reports readiness and what is wrong with
+a profile (it needs oMLX's management key, as `GET /v1/models/status` does).
 
-The directions are checked, never repaired: a file with non-finite values,
-rows that are not unit norm or not orthogonal within a layer, or no direction
-for a layer the profile steers makes the alias answer 400. Before the first
+A profile is checked, never repaired: an unknown key, a value of the wrong type
+or range, directions with non-finite values, rows that are not unit norm or not
+orthogonal within a layer, or no direction for a layer the profile steers make
+the alias answer 400. Before the first
 steered forward the profile is checked against the loaded model (hidden size,
 layer count); a mismatch fails that forward and the alias answers 503. The
 optional key `"model_fingerprint"` binds a profile to one checkpoint: copy the

@@ -165,7 +165,10 @@ Things that looked like shortcuts and were not:
 - **`model_fallback`.** oMLX serves an unknown model name from the default model, silently.
   If the plugin were broken, `deepseek-unlocked` would quietly answer as stock. The plugin
   answers 503 for its aliases whenever it is not fully installed, and every steered response
-  carries `X-Omlx-Steer`; my eval proxy rejects replies without it.
+  carries `X-Omlx-Steer`; my eval proxy rejects replies without it. A profile file with a
+  typo is the same trap: until 2026-12-22 its alias simply disappeared and stock answered.
+  Now every `<alias>.json` stays an alias and a broken one answers 400 with the reason, on
+  every JSON endpoint under `/v1/`.
 - **A global "steering on" flag.** Concurrent requests share one batch, so the mode has to be
   per row. Stock rows inside a mixed batch get `alpha = 0`; the kernel copies them untouched,
   and they are bit-identical to the same rows in an all-stock batch.
@@ -174,6 +177,10 @@ Things that looked like shortcuts and were not:
   uid instead, the same way oMLX itself tracks samplers per row.
 - **Shared MTP draft jobs.** Drafts of several requests run as one job; the profile of each
   draft is matched through that request's own draft cache.
+- **Trusting that every forward has a scope.** When a request joins a running MTP batch, oMLX
+  feeds the pending tokens in one extra forward outside its normal step. Without the row
+  scope there, a steered request gets one stock token and keeps it in its KV. A forward that
+  does not know the profile of its rows now raises instead of running stock.
 
 **Prefix / SSD cache.** A steered KV differs from the first token on, so the profile sha
 (profile file + directions file) is appended to the request's cache `extra_keys` from token 0,
@@ -181,7 +188,7 @@ through the same `Request` properties that carry image hashes for vision models.
 paged SSD cache and MTP priming sidecars are all keyed by it; stock requests produce exactly
 the keys they produced before.
 
-**Fail closed on upstream drift.** The plugin patches oMLX at import time. For each of the 31
+**Fail closed on upstream drift.** The plugin patches oMLX at import time. For each of the 34
 upstream functions it relies on, `pins.json` stores the sha256 of the source. A different oMLX
 version or any changed function: no hooks at all, stock runs as plain oMLX, and the alias
 answers 503 with the reason.
@@ -194,12 +201,15 @@ answers 503 with the reason.
  "writers": ["attn", "ffn", "engram"], "mtp": "last"}
 ```
 
-Edits are picked up on the next request, without touching the weights. A sweep mode (off in
+Edits are picked up on the next request, without touching the weights. Unknown keys, wrong
+types and values out of range (`alpha` is 0 to 2) are refused. A sweep mode (off in
 production) accepts per-request overrides of layers, alpha and directions.
 
 **Kernel.** `y - alpha * Rᵀ (R y)` for one token per threadgroup, `R` up to 4 rows in fp32,
 alpha per row. About 1 ms for the 65 projections of one forward (32 layers x 2 writers +
-Engram), roughly 2% of a decode step.
+Engram), roughly 2% of a decode step. Pass the number of tokens to a custom Metal kernel as an
+input, not as a template argument: as a template it compiled the kernel again for every new
+prompt length, which cost unlocked about 30 ms of time to first token.
 
 ## Finding the directions
 
@@ -445,17 +455,18 @@ On oMLX 0.8.8 (2026-12-22, same setup) stock decodes at 59.1 tok/s and unlocked 
 
 ## Code
 
-[`omlx-steer/`](omlx-steer/) (Apache-2.0, like oMLX): about 2300 lines of plugin and 4300 of
+[`omlx-steer/`](omlx-steer/) (Apache-2.0, like oMLX): about 2100 lines of plugin and 4400 of
 tools, tests and deploy scripts.
 
 | Path | What |
 |---|---|
 | `omlx_steer/__init__.py` | import hooks, version check, pins |
-| `omlx_steer/middleware.py` | aliases, `/v1/models`, 503, `X-Omlx-Steer`; its own answers need oMLX's API key |
+| `omlx_steer/middleware.py` | aliases, `/v1/models`, 400 / 503, `X-Omlx-Steer`; its own answers need oMLX's API key |
+| `omlx_steer/profiles.py` | profile files and their checks |
 | `omlx_steer/integration.py` | request, scheduler, batch generator, MTP helpers |
 | `omlx_steer/rows.py` | per-row profile scopes |
 | `omlx_steer/adapters/deepseek_v41.py` | the model hooks |
-| `omlx_steer/kernel.py` | the Metal kernel and its MLX reference |
+| `omlx_steer/kernel.py` | the Metal kernel |
 | `tools/capture.py`, `tools/directions.py`, `tools/sweep.py` | directions and screening |
 | `tools/golden.py`, `tools/speed.py` | reference outputs, speed / MTP |
 | `tools/verify_repack.py` | checks that an oQ4e checkpoint equals the source FP4 / FP8 weights bit for bit |

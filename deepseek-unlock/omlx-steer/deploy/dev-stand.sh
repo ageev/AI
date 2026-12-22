@@ -18,7 +18,7 @@ start)
 JSON
     # NOSTEER=1 runs plain oMLX (no hooks) for A/B comparisons.
     if [ -n "${NOSTEER:-}" ]; then ENTRY="-m omlx.cli"; else ENTRY="$ROOT/deploy/launch.py"; fi
-    OMLX_BASE_PATH="$DEV/base" OMLX_STEER_PROFILES="$DEV/profiles" OMLX_STEER_SWEEP=1 OMLX_STEER_DEBUG="${OMLX_STEER_DEBUG:-}" \
+    OMLX_BASE_PATH="$DEV/base" OMLX_STEER_PROFILES="$DEV/profiles" OMLX_STEER_SWEEP=1 \
         nohup "$ROOT/deploy/omlx-python.sh" $ENTRY serve \
         --model-dir "$DEV/models/tiny" --host 127.0.0.1 --port "$PORT" > "$DEV/server.log" 2>&1 &
     echo $! > "$DEV/server.pid"

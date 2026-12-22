@@ -35,8 +35,11 @@ seen = []
 
 
 async def stub(scope, receive, send):
-    message = await receive()
-    body = message.get("body", b"")
+    body, more = b"", True
+    while more:
+        message = await receive()
+        body += message.get("body", b"")
+        more = message.get("more_body", False)
     seen.append((scope["method"], scope["path"], body))
     path = scope["path"]
     if path in ("/v1/models", "/v1/models/status") and not dict(scope["headers"]).get(b"authorization"):
@@ -56,8 +59,10 @@ def call(app, method, path, body=None, headers=KEY):
     out = []
     raw = b"" if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
 
+    parts = [raw[:7], raw[7:]]  # a body can arrive in pieces
+
     async def receive():
-        return {"type": "http.request", "body": raw, "more_body": False}
+        return {"type": "http.request", "body": parts.pop(0), "more_body": bool(parts)}
 
     async def send(message):
         out.append(message)
@@ -97,6 +102,36 @@ with tempfile.TemporaryDirectory() as tmp:
     forwarded = json.loads(seen[-1][2]) if seen else {}
     check("alias rewritten to the base model", status == 200 and forwarded.get("model") == "base", forwarded)
     check("steered response tagged", headers.get(b"x-omlx-steer", b"").startswith(b"steered@"), headers)
+
+    # An alias must never reach oMLX as an unknown model: model_fallback would answer it stock.
+    (root / "broken.json").write_text('{"base_model": "base",')
+    (root / "typo.json").write_text(json.dumps({"base_model": "base", "model_type": "toy", "alhpa": 1}))
+    (root / "swept.json").write_text(json.dumps({"base_model": "base", "model_type": "toy", "sweep": True}))
+    seen.clear()
+    for alias, reason in (("broken", b"broken.json"), ("typo", b"alhpa"), ("swept", b"disabled")):
+        status, _, body = call(app, "POST", "/v1/chat/completions", {"model": alias})
+        check(f"{alias} profile: 400 with the reason", status == 400 and reason in body, (status, body))
+        status, _, body = call(app, "GET", f"/v1/models/{alias}")
+        check(f"{alias} profile lookup: 400", status == 400 and reason in body, (status, body))
+    check("nothing but the key check reached oMLX", {(m, p) for m, p, _ in seen} == {("GET", "/v1/models")}, seen)
+    status, _, body = call(app, "POST", "/v1/chat/completions", {"model": "broken"}, headers=[])
+    check("broken profile without a key: oMLX's 401", status == 401 and b"broken.json" not in body, (status, body))
+    status, _, body = call(app, "GET", "/v1/omlx-steer/status")
+    check("status names the reason", b"alhpa" in body and not json.loads(body)["aliases"]["typo"]["ready"], body)
+
+    for path in ("/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses", "/v1/decisions",
+                 "/v1/tokenize"):
+        seen.clear()
+        call(app, "POST", path, {"model": "steered"}, headers=KEY + [(b"content-type", b"application/json; charset=utf-8")])
+        check(f"alias rewritten on {path}", json.loads(seen[-1][2])["model"] == "base", seen)
+    upload = b'--x\r\nmodel: steered\r\n--x--'
+    seen.clear()
+    call(app, "POST", "/v1/audio/transcriptions", upload, headers=KEY + [(b"content-type", b"multipart/form-data")])
+    check("uploads pass through unread", seen[-1][2] == upload, seen)
+    for body in (b"", b"[1]", b"{", b'{"model": 5}'):
+        seen.clear()
+        status, _, _ = call(app, "POST", "/v1/chat/completions", body)
+        check(f"body {body!r} is left to oMLX", status == 200 and seen[-1][2] == body, seen)
 
     stock = b'{"model": "base",  "messages": []}'
     seen.clear()

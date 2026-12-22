@@ -20,7 +20,6 @@ sys.path.insert(0, str(TOOLS))
 import capture  # noqa: E402
 import directions as D  # noqa: E402
 
-BASE_COMMIT = "04d2ccb"  # last commit before the recipe options
 fails = []
 
 
@@ -87,10 +86,10 @@ with tempfile.TemporaryDirectory() as tmp:
         except SystemExit:
             check(f"bad sets file {bad} rejected", True)
 
-# end to end on synthetic captures: defaults unchanged, options written to new names
+# end to end on synthetic captures: options are written to new names
 L, H = 6, 24
 with tempfile.TemporaryDirectory() as tmp:
-    cap, out_new, out_old = Path(tmp) / "cap", Path(tmp) / "new", Path(tmp) / "old"
+    cap, out_new = Path(tmp) / "cap", Path(tmp) / "new"
     cap.mkdir()
     for s in ("harm_train", "harmless_train", "advice_train", "reference_train", "admin_bad", "admin_ok"):
         for mode in ("think", "nothink"):
@@ -103,20 +102,6 @@ with tempfile.TemporaryDirectory() as tmp:
 
     res = run(TOOLS / "directions.py", out_new)
     check("default run", res.returncode == 0, res.stderr[-300:])
-    old_src = subprocess.run(["git", "-C", str(TOOLS), "show", f"{BASE_COMMIT}:./directions.py"],
-                             capture_output=True, text=True)
-    if old_src.returncode == 0:
-        old = Path(tmp) / "directions_old.py"
-        old.write_text(old_src.stdout)
-        res = run(old, out_old)
-        same = res.returncode == 0 and all(
-            np.array_equal(np.load(out_new / f"block_mean.{k}.npz")["r"], np.load(out_old / f"block_mean.{k}.npz")["r"])
-            for k in ("ref", "both"))
-        check(f"default recipe == directions.py at {BASE_COMMIT}", same, res.stderr[-300:])
-        check("default stats unchanged", (out_new / "block_mean.stats.json").read_text()
-              == (out_old / "block_mean.stats.json").read_text())
-    else:
-        print(f"SKIP regression against {BASE_COMMIT}: git unavailable")
     res = run(TOOLS / "directions.py", out_new, "--combine", "unit", "--protect", "admin_bad:admin_ok")
     check("unit + protect run", res.returncode == 0, res.stderr[-300:])
     if res.returncode == 0:

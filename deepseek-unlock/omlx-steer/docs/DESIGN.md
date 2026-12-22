@@ -67,9 +67,10 @@ A forward's rows come from a scope listing one profile (or `None`) per row.
   MTP verify blocks); the generic per-row path learns the current row from
   `DeepseekV41Cache.extract(idx)`. Stock rows inside a mixed batch are copied
   untouched by the kernel.
-* A mixed scope whose length does not match the forward's rows raises
-  `_MtpStepFallback`, so the MTP step falls back to the standard step; it
-  never silently runs stock. DSpark drafts of shared draft jobs are matched to
+* A forward outside of any scope while requests are steered, or in a mixed
+  scope whose length does not match its rows, raises `_MtpStepFallback`: an
+  MTP step falls back to the standard step, anything else fails the request.
+  It never silently runs stock. DSpark drafts of shared draft jobs are matched to
   their request through the request's own draft cache; when several requests
   draft in one pass, each row is matched through its own cache.
 
@@ -138,6 +139,10 @@ Other paths and how they relate to the hooks:
   pack, as head and as companion; they take the one-request prefill path and
   stock requests keep packing. The scheduler wrapper still refuses a pack
   that holds a steered row.
+* A prefill helper Mac runs the first layers without the hooks, so
+  `Scheduler._start_helper_prefill` (pinned) refuses steered requests and they
+  prefill on this Mac. A model served by a cluster runs in other processes,
+  which the plugin does not patch: do not point a profile at one.
 * Shared live prefixes between concurrent requests (`_publish_live_prefix`)
   compare the cache keys of both requests from token 0
   (`_common_key_prefix_len`), so the profile salt keeps stock and steered
@@ -209,10 +214,21 @@ bf16 leaves about 1e-4).
 `pins.json` holds the sha256 of the source of every upstream function the
 hooks rely on, and `SUPPORTED_OMLX` the one oMLX version they were reviewed
 for. A module is patched only on that version and only if all its pins
-match; any mismatch keeps the stock path and makes every steering alias
-answer 503 (oMLX's `model_fallback` would otherwise serve the stock model
-under the alias name). `deploy/launch.py` starts stock oMLX with the same
-503 guard if the plugin cannot even be imported.
+match; any mismatch, or a patch that fails, keeps the stock path and makes
+every steering alias answer 503. All modules are checked when the model loads,
+also those oMLX imports later. `deploy/launch.py` starts stock oMLX with the
+same 503 guard if the plugin cannot even be imported.
+
+## Aliases never fall through
+
+With oMLX's `model_fallback` on, a model id oMLX does not know is answered by
+the default model. The middleware therefore takes every JSON `POST` under
+`/v1/` that names an alias, not only the chat endpoints, and every
+`<alias>.json` in the profiles directory stays an alias even when its profile
+cannot be used: a file that does not parse, an unknown key, a value out of
+range, directions that are missing or broken, or a sweep profile while sweep
+mode is off all answer 400 with the reason. The status lists the reason under
+`error`.
 
 ## Authentication
 
@@ -229,10 +245,9 @@ oMLX request after the body rewrite and goes through oMLX's own checks.
 
 `kernel.py` does `y - alpha * Rᵀ (R y)` for one token per threadgroup in one
 dispatch, `R` up to 4 orthonormal rows in fp32, alpha per row (0 = untouched
-copy). `impl: "mlx"` in a profile selects the MLX-ops reference. One call
-projects all rows of a tensor with one implementation: if any projecting row
-asks for `"mlx"`, the whole call runs the reference (it is the reference; the
-kernel matches it within one bf16 step).
+copy). It matches the same projection in MLX ops within one bf16 step. The
+number of tokens per row is an input, not a template argument: Metal would
+otherwise compile the kernel again for every new prompt length (about 40 ms).
 
 ## Capture
 

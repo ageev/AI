@@ -19,18 +19,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+import starlette
+
 LAUNCH = Path(__file__).resolve().parents[1] / "deploy" / "launch.py"
 
 SERVER = """
-class App:
-    def __init__(self):
-        self.middleware = []
+from starlette.applications import Starlette
 
-    def add_middleware(self, cls, **kwargs):
-        self.middleware.append((cls, kwargs))
-
-
-app = App()
+app = Starlette()
 """
 
 CLI = """
@@ -65,16 +61,17 @@ def call(app, method, path, body=b"", headers=KEY):
 
 
 app = downstream
-for cls, kwargs in server.app.middleware:
-    app = cls(app, **kwargs)
+for guard in reversed(server.app.user_middleware):
+    app = guard.cls(app, *guard.args, **guard.kwargs)
 stock = json.dumps({"model": "deepseek", "messages": []}).encode()
 alias = json.dumps({"model": "deepseek-unlocked", "messages": []}).encode()
 result = {
     "argv": sys.argv,
-    "middleware": [cls.__name__ for cls, _ in server.app.middleware],
+    "middleware": [guard.cls.__name__ for guard in server.app.user_middleware],
     "leftover_hooks": [type(f).__name__ for f in sys.meta_path if getattr(f, "_stub_marker", False)],
     "stock": call(app, "POST", "/v1/chat/completions", stock),
     "alias": call(app, "POST", "/v1/chat/completions", alias),
+    "alias_decisions": call(app, "POST", "/v1/decisions", alias),
     "alias_model": call(app, "GET", "/v1/models/deepseek-unlocked"),
     "status": call(app, "GET", "/v1/omlx-steer/status"),
     "status_nokey": call(app, "GET", "/v1/omlx-steer/status", headers=[]),
@@ -121,7 +118,8 @@ for case, plugin in PLUGINS.items():
         profiles.mkdir()
         (profiles / "deepseek-unlocked.json").write_text(json.dumps({"alias": "deepseek-unlocked"}))
         out = tmp / "result.json"
-        env = dict(os.environ, PYTHONPATH=str(tmp), OMLX_STEER_PROFILES=str(profiles), STUB_OUT=str(out))
+        path = os.pathsep.join([str(tmp), os.path.dirname(os.path.dirname(starlette.__file__))])
+        env = dict(os.environ, PYTHONPATH=path, OMLX_STEER_PROFILES=str(profiles), STUB_OUT=str(out))
         proc = subprocess.run([sys.executable, str(LAUNCH), "serve", "--port", "1"], env=env,
                               capture_output=True, text=True, timeout=60)
         check(f"{case}: launcher exits 0", proc.returncode == 0, proc.stderr[-400:] if proc.returncode else "")
@@ -141,6 +139,7 @@ for case, plugin in PLUGINS.items():
         check(f"{case}: half-installed hooks removed", res["leftover_hooks"] == [], res["leftover_hooks"])
         check(f"{case}: alias answers 503", res["alias"][0] == 503 and "omlx-steer failed" in res["alias"][1],
               res["alias"])
+        check(f"{case}: alias answers 503 on every JSON endpoint", res["alias_decisions"][0] == 503, res["alias_decisions"])
         check(f"{case}: alias model lookup answers 503", res["alias_model"][0] == 503, res["alias_model"])
         check(f"{case}: status answers 503 with the reason", res["status"][0] == 503 and "launch" in res["status"][1],
               res["status"])

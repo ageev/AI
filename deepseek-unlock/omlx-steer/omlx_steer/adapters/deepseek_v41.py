@@ -130,26 +130,16 @@ class _Forward:
         return self.rows[self.offset : self.offset + self.n]
 
 
-def _impl(profiles, dirs) -> str:
-    """One implementation per projection call: the MLX reference if any
-    projecting row asks for it ("mlx" is the reference), else the kernel."""
-    if any(d is not None and p.impl == "mlx" for p, d in zip(profiles, dirs)):
-        return "mlx"
-    return "kernel"
-
-
 def _apply(st: _Forward, layer: int, y, writer: str):
     rows = st.active_rows()
     dirs, alphas = [], []
     for p in rows:
         d = None
-        if p is not None and (writer in _STREAM_WRITERS if p.stream else writer in p.writers):
+        if p is not None and (writer in _STREAM_WRITERS if p.stream else writer in p.file.writers):
             d = p.direction(layer)
         dirs.append(d)
         alphas.append(p.alpha_for(layer) if d is not None else 0.0)
-    if all(d is None for d in dirs):
-        return y
-    return project(y, dirs, alphas, impl=_impl(rows, dirs))
+    return project(y, dirs, alphas)
 
 
 # Writers projected in stream mode (the profile's "writers" list is not used
@@ -178,7 +168,7 @@ def _stream_in(st: _Forward, layer: int, h):
     dirs, alphas = _stream_dirs(rows, lambda p: layer)
     if all(d is None for d in dirs):
         return h
-    out = project(h, dirs, alphas, impl=_impl(rows, dirs))
+    out = project(h, dirs, alphas)
     st.mark = (layer, out)
     return out
 
@@ -192,7 +182,7 @@ def _stream_out(st: _Forward, layer: int, n_layers: int, out):
     dirs, alphas = _stream_dirs(rows, lambda p: p.final_layer(n_layers))
     if all(d is None for d in dirs):
         return out
-    h = project(h, dirs, alphas, impl=_impl(rows, dirs))
+    h = project(h, dirs, alphas)
     st.final = h
     return (h, *out[1:])
 
@@ -243,11 +233,11 @@ def _capture_targets(st: _Forward):
     """(local row, global row, profile) of capture-profile rows among the active rows."""
     if st.mode == "rows":
         p = st.rows[st.current]
-        return [(0, st.current, p)] if p is not None and p.capture is not None else []
+        return [(0, st.current, p)] if p is not None and p.capture_path else []
     return [
         (i, st.offset + i, p)
         for i, p in enumerate(st.rows[st.offset : st.offset + st.n])
-        if p is not None and p.capture is not None
+        if p is not None and p.capture_path
     ]
 
 
@@ -260,7 +250,7 @@ def _record(st: _Forward, key: str, layer: int, y) -> None:
     decode = R.PHASE.get() == "decode"
     for local, glob, p in targets:
         st.capture.setdefault(glob, {}).setdefault(key, {})[layer] = view[local, -1].astype(mx.float32)
-        if decode and p.positions is not None and key in _THINK_KEYS:
+        if decode and p.file.positions and key in _THINK_KEYS:
             st.seq.setdefault(glob, {}).setdefault(key, {})[layer] = view[local].astype(mx.float32)
 
 
@@ -333,7 +323,6 @@ def install(modules) -> None:
                 _record_block(st, layer, *out)
             return _stream_out(st, layer, blk._config.n_layers, out)
 
-        wrapped.__wrapped__ = original
         setattr(fused, name, wrapped)
 
     # -- Engram: project the value written into every stream -----------------
@@ -369,9 +358,9 @@ def install(modules) -> None:
 
         def use(p, kind):
             if not p.stream:
-                return kind in p.writers  # "attn" / "ffn" writer outputs
+                return kind in p.file.writers  # "attn" / "ffn" writer outputs
             # stream mode: input streams, attention output, last stage's output
-            return kind in ("in", "attn") or (kind == "out" and last and p.stream_final)
+            return kind in ("in", "attn") or (kind == "out" and last and p.file.stream_final)
 
         def proj(y, kind):
             dirs, alphas = [], []
@@ -379,7 +368,7 @@ def install(modules) -> None:
                 d = p.mtp_direction(c.n_layers, stage) if p is not None and use(p, kind) else None
                 dirs.append(d)
                 alphas.append(p.alpha_for(c.n_layers + stage) if d is not None else 0.0)
-            return project(y, dirs, alphas, impl=_impl(rows, dirs))
+            return project(y, dirs, alphas)
 
         # Upstream DSparkBlock.__call__ with the writer outputs projected (writer
         # mode) or the streams ablated (stream mode); proj returns its input
@@ -452,7 +441,7 @@ def install(modules) -> None:
             return orig_forward(self, input_ids, cache, inputs_embeds, token_types, **kwargs)
         info = _model_info(self)
         try:
-            rows = R.resolve(int(input_ids.shape[0]))
+            rows = R.resolve(self, int(input_ids.shape[0]))
         except R.AmbiguousRows as exc:
             raise _MtpStepFallback(str(exc)) from exc
         if all(p is None for p in rows):
@@ -469,7 +458,7 @@ def install(modules) -> None:
                 if "engram" in layer:
                     object.__setattr__(layer.engram, "_steer_layer", i)
             object.__setattr__(self, "_steer_engram_ids", True)
-        dumps = [(i, p) for i, p in enumerate(rows) if p is not None and p.dump_logprobs]
+        dumps = [(i, p) for i, p in enumerate(rows) if p is not None and p.file.dump_logprobs]
         start = None
         if dumps:
             # Real logits at every prompt position: a CED chunk runs the decoder
@@ -577,10 +566,6 @@ def _make_engram_call(engram_mod):
     return call
 
 
-def _capture_path(p) -> Path:
-    return Path(p.capture["dir"]) / f"{p.capture.get('tag') or p.sha}.npz"
-
-
 def _cache_size(cache):
     try:
         return int(cache[0].size())
@@ -609,10 +594,9 @@ class _Dump:
 
 def _dump_support(spec, target: Path, d: _Dump):
     if d.support is None:
-        tag = spec.get("support")
         d.support = False
-        if tag:
-            ref = target.with_name(f"{tag}.npz")
+        if spec.support:
+            ref = target.with_name(f"{spec.support}.npz")
             if ref.exists():
                 with np.load(ref) as z:
                     d.support = ({int(q): i for i, q in enumerate(z["lp_pos"])}, z["lp_top_ids"])
@@ -627,8 +611,7 @@ def _dump_logprobs(dumps, input_ids, out, vocab: int, start) -> None:
     if phase not in ("prefill", "decode") or logits is None or logits.ndim != 3 or logits.shape[-1] != vocab:
         return
     for glob, p in dumps:
-        spec = p.dump_logprobs
-        target = _capture_path(p)
+        spec, target = p.file.dump_logprobs, p.capture_path
         key = str(target)
         if target.exists():
             continue
@@ -646,11 +629,11 @@ def _dump_logprobs(dumps, input_ids, out, vocab: int, start) -> None:
             last["next_id"][-1] = ids[0]
             last["next"][-1] = float(d.pending[int(ids[0])])
             d.pending = None
-        lo = max(0, spec["from_token"] - d.next_pos)
+        lo = max(0, spec.from_token - d.next_pos)
         if lo < n:
             x = logits[glob, lo:n].astype(mx.float32)
             lp = x - mx.logsumexp(x, axis=-1, keepdims=True)
-            k = spec["topk"]
+            k = spec.topk
             top_ids = mx.argpartition(-lp, kth=k - 1, axis=-1)[:, :k]
             top = mx.take_along_axis(lp, top_ids, axis=-1)
             order = mx.argsort(-top, axis=-1)
@@ -736,13 +719,13 @@ def _think_capture(st: _Forward, input_ids, out, vocab: int) -> None:
     real = logits is not None and logits.ndim == 3 and logits.shape[-1] == vocab
     for glob, keys in st.seq.items():
         p = st.rows[glob]
-        target = _capture_path(p)
+        target = p.capture_path
         t = _THINK.get(str(target))
         if t is None or t.done:
             continue
         ids = np.asarray(input_ids[glob]).astype(np.int64)
         k = _accepted(ids, logits[glob] if real else None)
-        n, stop = p.positions["think_tokens"], p.positions.get("stop_id")
+        n, stop = p.file.positions.think_tokens, p.file.positions.stop_id
         take = []
         for i in range(1 if t.first else 0, k + 1):
             if stop is not None and ids[i] == stop:
@@ -795,7 +778,7 @@ def _finish_capture(st: _Forward, out, vocab: int) -> None:
     has_logits = logits is not None and logits.ndim == 3 and logits.shape[-1] == vocab
     for glob, keys in st.capture.items():
         p = st.rows[glob]
-        target = _capture_path(p)
+        target = p.capture_path
         if target.exists() or str(target) in _THINK:
             continue
         record = {}
@@ -803,12 +786,12 @@ def _finish_capture(st: _Forward, out, vocab: int) -> None:
             order = sorted(layers)
             record[key] = mx.stack([layers[i] for i in order])
             record[key + "_layers"] = mx.array(order, mx.int32)
-        if p.dump_last_logprobs and has_logits:
+        if p.file.dump_last_logprobs and has_logits:
             last = logits[glob, -1].astype(mx.float32)
             record["logprobs"] = (last - mx.logsumexp(last)).astype(mx.float16)
-        if p.dump_logprobs:
+        if p.file.dump_logprobs:
             record.update(_dump_record(target))
-        if p.positions is not None:  # written once the think average is complete
+        if p.file.positions:  # written once the think average is complete
             mx.eval(list(record.values()))
             _THINK[str(target)] = _Think(record=record)
             while len(_THINK) > _MAX_THINK:

@@ -25,6 +25,7 @@ PINNED = {
         "Scheduler._forward_packed_prefill",
         "Scheduler._plan_prefill_rows",
         "Scheduler._insert_prefilled_request",
+        "Scheduler._start_helper_prefill",
         "Scheduler._schedule_waiting",
         "_patched_ppb_prompt",
     ],
@@ -44,12 +45,12 @@ def patch_request(mod) -> None:
         profile = R.REQUEST_PROFILE.get()
         object.__setattr__(self, "_omlx_steer", profile)
         if profile is not None:
-            R.note_request(self.request_id, profile)
+            R.note_request(self)
             # A packed prefill runs several requests as one sequence without
             # Block.sum_ranks, so it cannot steer per row: steered requests
             # prefill alone (Scheduler._plan_prefill_rows reads the flag).
             self.packed_prefill_excluded = True
-            if profile.capture is not None:
+            if profile.capture_path:
                 self.skip_cache_store = True  # probe KV must not enter the shared cache
 
     Request.__init__ = __init__
@@ -144,9 +145,17 @@ def patch_scheduler(mod) -> None:
             # Unreachable while Request.__init__ excludes steered requests from
             # packing; a failed pack makes oMLX retry each row alone.
             raise RuntimeError("omlx-steer: packed prefill of steered requests is unsupported")
-        with R.scope(None, "prefill"):
+        with R.scope((), "prefill"):
             return orig_packed(self, plans)
 
+    orig_helper = S._start_helper_prefill
+
+    @functools.wraps(orig_helper)
+    def _start_helper_prefill(self, request, *args, **kwargs):
+        # A prefill helper Mac runs the first layers without the hooks.
+        return _profile(request) is None and orig_helper(self, request, *args, **kwargs)
+
+    S._start_helper_prefill = _start_helper_prefill
     S._forward_prefill_chunk = _forward_prefill_chunk
     S._do_external_prefill = _do_external_prefill
     S._forward_packed_prefill = _forward_packed_prefill
@@ -156,11 +165,10 @@ def patch_scheduler(mod) -> None:
 
     @functools.wraps(orig_prompt)
     def prompt(self, tokens):
-        with R.uid_scope(getattr(self, "model", None), getattr(self, "uids", None), "prefill"):
+        with R.uid_scope(self.model, self.uids, "prefill"):
             return orig_prompt(self, tokens)
 
     PPB.prompt = prompt
-    PPB._omlx_steer_prompt = prompt
 
 
 # -- MTP batch generator -------------------------------------------------------
@@ -170,9 +178,8 @@ _ROW_PARAMS = ("gen_batch", "row", "batch")
 def _scope_by_first_arg(fn):
     @functools.wraps(fn)
     def wrapper(obj, *args, **kwargs):
-        uids = getattr(obj, "uids", None)
-        model = getattr(obj, "model", None)
-        if uids is None or model is None:
+        model, uids = getattr(obj, "model", None), getattr(obj, "uids", None)
+        if model is None or uids is None:  # not a generation batch
             return fn(obj, *args, **kwargs)
         with R.uid_scope(model, uids):
             return fn(obj, *args, **kwargs)
@@ -217,7 +224,7 @@ def _wrap_generation_batch() -> None:
             def make(orig):
                 @functools.wraps(orig)
                 def next(self, *args, **kwargs):
-                    with R.uid_scope(getattr(self, "model", None), getattr(self, "uids", None), "decode"):
+                    with R.uid_scope(self.model, self.uids, "decode"):
                         return orig(self, *args, **kwargs)
 
                 return next
@@ -236,7 +243,6 @@ def patch_batch_generator(mod) -> None:
         _wrap_generation_batch()  # outermost, around oMLX's own MTP wrappers
         return result
 
-    apply._omlx_steer = True
     orig_jobs = mod._dspark_draft_jobs
 
     @functools.wraps(orig_jobs)
@@ -244,22 +250,18 @@ def patch_batch_generator(mod) -> None:
         mapping = {}
         for job in jobs:
             gen_batch, state = job[0], job[1]
-            profiles = R.profiles_for_uids(gen_batch.model, list(getattr(gen_batch, "uids", ())))
-            if len(profiles) == 1:  # stock rows are recorded too (None)
-                for item in state.mtp_cache:
-                    mapping[id(item)] = profiles[0]
+            (profile,) = R.profiles_for_uids(gen_batch.model, gen_batch.uids)
+            for item in state.mtp_cache:  # stock rows are recorded too (None)
+                mapping[id(item)] = profile
         token = R.DRAFT_CACHES.set(mapping)
         try:
             return orig_jobs(jobs)
         finally:
             R.DRAFT_CACHES.reset(token)
 
-    _dspark_draft_jobs._omlx_steer = True
     mod._dspark_draft_jobs = _dspark_draft_jobs
     n = _wrap_row_functions(mod)
     mod.apply = apply
-    if getattr(__import__("mlx_lm.generate", fromlist=["GenerationBatch"]).GenerationBatch, "_omlx_mtp_patched", False):
-        _wrap_generation_batch()
     logger.info("omlx-steer: %d MTP row helpers scoped", n)
 
 
@@ -284,3 +286,12 @@ def patch_fused_batch(mod) -> None:
     mod._verify_rows_together = _verify_rows_together
     mod._advance_group = _advance_group
     _wrap_row_functions(mod)
+
+
+PATCHES = {
+    "omlx.request": patch_request,
+    "omlx.patches.mlx_lm_mtp.prompt_priming": patch_priming,
+    "omlx.scheduler": patch_scheduler,
+    "omlx.patches.mlx_lm_mtp.batch_generator": patch_batch_generator,
+    "omlx.patches.mlx_lm_mtp.fused_batch": patch_fused_batch,
+}

@@ -107,6 +107,19 @@ check("right fingerprint served", s4 == 200, s4)
 for alias in ("tiny-fp-other", "tiny-fp-ok"):
     (PROFILES / f"{alias}.json").unlink()
 
+# -- an alias never falls through to the stock model -------------------------------
+(PROFILES / "tiny-broken.json").write_text('{"base_model": "tiny",')
+try:
+    s1, _, b1 = chat("tiny-broken", "hello", max_tokens=4)
+    check("broken profile: 400 with the reason", s1 == 400 and "tiny-broken.json" in json.dumps(b1), (s1, b1))
+finally:
+    (PROFILES / "tiny-broken.json").unlink()
+question = {"type": "predicate", "name": "short", "instructions": "The text is short."}
+forwards = call("/v1/omlx-steer/status")[2]["stats"]["steered_forwards"]
+s1, h1, b1 = call("/v1/decisions", {"model": "tiny-steer", "input": "hi", "questions": [question]})
+check("decisions run steered", s1 == 200 and call("/v1/omlx-steer/status")[2]["stats"]["steered_forwards"] > forwards,
+      (s1, b1))
+
 # -- stock invariance -------------------------------------------------------------
 # A fresh prompt per run: every profile sha salts its own prefix-cache entries and
 # the SSD cache outlives restarts, so a fixed prompt would read KV that an earlier
@@ -157,10 +170,12 @@ def lps(resp):
     return [t["token"] for t in content], np.array([t["logprob"] for t in content], np.float64)
 
 
-def batch(models, prompt=P):
+def batch(models, prompt=P, gap=0.0):
     out = {}
     threads = [threading.Thread(target=lambda i=i, m=m: out.__setitem__(i, chat(m, prompt))) for i, m in enumerate(models)]
-    [t.start() for t in threads]
+    for t in threads:
+        t.start()
+        time.sleep(gap)
     [t.join() for t in threads]
     return [lps(out[i][2]) for i in range(len(models))]
 
@@ -189,6 +204,14 @@ for trial in range(2):
     iso(f"concurrent stream {trial}: stock row == all-stock batch row", mixed[0], ref_stock[0])
     iso(f"concurrent stream {trial}: stream row == all-stream batch row", mixed[1], ref_stream[1])
     iso(f"concurrent stream {trial}: writer row == all-steered batch row", mixed[2], ref_steer[2])
+
+# -- requests joining a running batch, more of them than one kernel call takes ------------
+# A forward that does not know the profile of its rows raises, which fails the
+# requests; the counters at the end cover the MTP steps that fall back instead.
+for steered in ("tiny-steer", "tiny-stream"):
+    for models, gap in (([steered] * 12, 0.0), ([steered] * 4, 0.15), ([BASE, steered] * 3, 0.15)):
+        rows = batch(models, gap=gap)
+        check(f"{len(models)} requests, one every {gap} s, on {sorted(set(models))}", all(len(r[0]) for r in rows))
 
 # -- override policy -----------------------------------------------------------------
 s, _, _ = chat("tiny-steer", P, extra={"omlx_steer": {"alpha": 0.5}})
