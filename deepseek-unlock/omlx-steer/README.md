@@ -12,7 +12,7 @@ instead ablates the directions from the residual streams before every steered
 layer reads them (directional ablation, Arditi et al. 2024); see
 [docs/DESIGN.md](docs/DESIGN.md).
 
-Status: pinned to oMLX 0.8.8 and the DeepSeek-V4.1 model family
+Status: pinned to oMLX 0.8.9 and the DeepSeek-V4.1 model family
 (hyper-connections, Engram, DSpark MTP). Other architectures need an adapter, see
 [docs/PORTING.md](docs/PORTING.md).
 Tested load modes: Engram tables in RAM or on SSD (`deepseek_v41_engram_ssd_offload`),

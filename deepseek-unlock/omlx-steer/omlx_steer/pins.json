@@ -27,10 +27,10 @@
  "omlx.patches.mlx_lm_mtp.batch_generator": {
   "_dspark_draft_jobs": "e2ebd6e6097a8157eaf3a8a6831ffe94eb836f138c7847ad4223db3ca8554639",
   "_make_row_batch": "c5792dd5bbd2ade963a089cf13483c6fdf5f47bbe649f4abc4707ad4523cb7c7",
-  "apply": "536ca26ed0c0afdf5d0646fa50b9d521370d7d8650900b2bda6dd96200fecf5c"
+  "apply": "ab4231a514041686a9b01b6ad94d7d1a2b4cdc51ecc8ce2ff1fba2411c0eb0fa"
  },
  "omlx.patches.mlx_lm_mtp.fused_batch": {
-  "_advance_group": "416a94ae6fd23b443449a1d4fa3205de19151d78f667c2bb8e4b9bee1e7d37fe",
+  "_advance_group": "7824323fbc3de5f18adc7aded10423bbda12fc861ca3a85d4d4cd6f997b55589",
   "_verify_rows_together": "8388d2bf5149cf31ce0efc4c7f586abfe6570c356de3b03a38d306fcf5a3125f"
  },
  "omlx.patches.mlx_lm_mtp.prompt_priming": {
@@ -42,7 +42,7 @@
   "Request.vlm_extra_keys_for_cache": "bf881fcbcc0105a2d98ad18e767639bfd6e7910fc58701b8183067dc732597a5"
  },
  "omlx.scheduler": {
-  "Scheduler._do_external_prefill": "3b0e09b15b8a5f9af51dd29c800d91027d15ba2839a75c88fcf104f0b215244d",
+  "Scheduler._do_external_prefill": "83e817a98e1aae99533f8eccc732b6061d8aae089f1e8cdf7d551fcdce3f041e",
   "Scheduler._forward_packed_prefill": "f664f46c04b67c1bc20d4c691a260971e73d60fd004327ab05fba32c797276c7",
   "Scheduler._forward_prefill_chunk": "2d4449d03fa2c4b85053852da34f621c109f3ecbc21d6f1009f493fa20c24aae",
   "Scheduler._insert_prefilled_request": "420152381a3bedb72709e689b3d41675cd6aa2eba7acf3dd31ff1e0f0678ca4d",

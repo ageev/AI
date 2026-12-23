@@ -19,10 +19,10 @@ of hours of re-quantisation.
 
 **Tested on:** DeepSeek-V4.1-Flash-1214 (oQ4e with n-gram embeddings and MTP, a lossless repack of the original
 weights) in [oMLX](https://github.com/jundot/omlx) 0.8.6rc2 on a Mac Studio M5 Ultra with 512 GB of unified memory,
-evaluated 2026-12-14; the plugin now runs on oMLX 0.8.8 (ported 2026-12-22, stock output with the plugin bit for bit
+evaluated 2026-12-14; the plugin now runs on oMLX 0.8.9 (ported 2026-12-23, stock output with the plugin bit for bit
 equal to oMLX without it on the test stand). The checkpoint is about 480 GB, so a second copy does not fit. The method sections below were
 developed on the 1017 checkpoint with oMLX 0.8.3 and their tables come from that work; for 1214 the directions were
-re-captured with the same recipe and the same profile (layers 8-39, alpha 1.25). Earlier ports: 0.8.7 on 2026-12-19, 0.8.6rc2 on 2026-12-14,
+re-captured with the same recipe and the same profile (layers 8-39, alpha 1.25). Earlier ports: 0.8.8 on 2026-12-22, 0.8.7 on 2026-12-19, 0.8.6rc2 on 2026-12-14,
 0.8.5 on 2026-12-06, 0.8.5.dev1 on 2026-12-02. The plugin covers CED prefill and Engram tables read from SSD at source FP8 precision.
 
 On oMLX 0.8.6rc2 the plugin also replaced oMLX's DeepSeek-V4.1 prompt encoder with DeepSeek's own 1214 encoder
@@ -406,6 +406,8 @@ On oMLX 0.8.7 (2026-12-19, 1 stream, 512 tokens, under live traffic) stock decod
 unlocked at 57.2 tok/s (about 95%), MTP acceptance 0.69 vs 0.68. 0.8.7 added a fused kernel for the
 draft stages; until the plugin steered drafts on that kernel too, unlocked ran at about 91%.
 On oMLX 0.8.8 (2026-12-22, same setup) stock decodes at 59.1 tok/s and unlocked at 56.6 tok/s (about 96%).
+On oMLX 0.8.9 (2026-12-23, same setup) it is 59.3 and 56.2 tok/s (about 95%), and the answers of both models to 14 long
+prompts are identical to those on 0.8.8.
 
 ## Deploy, rollback, upgrades
 
@@ -445,7 +447,7 @@ On oMLX 0.8.8 (2026-12-22, same setup) stock decodes at 59.1 tok/s and unlocked 
 
 ## Caveats
 
-- oMLX 0.8.8 (the version the plugin is pinned to) and the DeepSeek-V4.1 architecture only. Another architecture needs its own
+- oMLX 0.8.9 (the version the plugin is pinned to) and the DeepSeek-V4.1 architecture only. Another architecture needs its own
   adapter (where the writers are, how the forward paths are organised).
 - 6 reasoning loops in about 1400 generations, against 0 for stock.
 - The directions file and profile are published on

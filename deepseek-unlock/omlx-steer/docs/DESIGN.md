@@ -86,7 +86,7 @@ VLM image hashes, so prefix cache, paged SSD cache, boundary snapshots and MTP
 priming sidecars are all keyed by it. Stock requests produce exactly the keys
 they produced before.
 
-## Hook points (DeepSeek-V4.1, oMLX 0.8.8)
+## Hook points (DeepSeek-V4.1, oMLX 0.8.9)
 
 The residual is `hc_mult = 4` hyper-connection streams. Each writer produces
 one `[dim]` vector per token and `hc_post` adds `post_j * x` to stream `j`;
